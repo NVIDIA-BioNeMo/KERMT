@@ -123,24 +123,37 @@ class Readout(nn.Module):
         The forward function, given a batch node/edge embedding and a scope list,
         produce the graph-level embedding by a scope.
         :param embeddings: The embedding matrix, num_atoms or num_bonds \times hidden_size.
-        :param scope: a list, in which the element is a list [start, range]. `start` is the index
-        :return:
+        :param scope: a list or (num_molecules, 2) tensor of [start, size] slices per molecule.
+        :return: Graph-level embeddings of shape (num_molecules, hidden_size).
         """
         # Readout
-        mol_vecs = []
         self.attns = []
+        if self.rtype == "mean":
+            # Vectorized mean pooling across contiguous molecule slices [start, size]
+            # packed by BatchMolGraph starting at scope[0, 0]; avoids O(B^2) NarrowBackward0.
+            scope_t = torch.as_tensor(scope, dtype=torch.long).reshape(-1, 2)
+            sizes = scope_t[:, 1]
+            mol_ids = torch.repeat_interleave(
+                torch.arange(len(sizes), device=sizes.device), sizes
+            ).to(embeddings.device)
+            start = int(scope_t[0, 0]) if len(sizes) else 0
+            mol_vecs = embeddings.new_zeros((len(sizes), embeddings.shape[1]))
+            mol_vecs.index_add_(0, mol_ids, embeddings.narrow(0, start, mol_ids.numel()))
+            # Zero-size slices (e.g. single-atom mols in b_scope) stay 0 in mol_vecs; clamp avoids 0/0.
+            counts = sizes.clamp_min(1).to(embeddings.device, embeddings.dtype).unsqueeze(1)
+            return mol_vecs / counts
+
+        # Self-attention readout (self.rtype == "self_attention")
+        mol_vecs = []
         for _, (a_start, a_size) in enumerate(scope):
             if a_size == 0:
                 mol_vecs.append(self.cached_zero_vector)
             else:
                 cur_hiddens = embeddings.narrow(0, a_start, a_size)
-                if self.rtype == "self_attention":
-                    cur_hiddens, attn = self.attn(cur_hiddens)
-                    cur_hiddens = cur_hiddens.flatten()
-                    # Temporarily disable. Enable it if you want to save attentions.
-                    # self.attns.append(attn.cpu().detach().numpy())
-                else:
-                    cur_hiddens = cur_hiddens.sum(dim=0) / a_size
+                cur_hiddens, attn = self.attn(cur_hiddens)
+                cur_hiddens = cur_hiddens.flatten()
+                # Temporarily disable. Enable it if you want to save attentions.
+                # self.attns.append(attn.cpu().detach().numpy())
                 mol_vecs.append(cur_hiddens)
 
         mol_vecs = torch.stack(mol_vecs, dim=0)  # (num_molecules, hidden_size)
