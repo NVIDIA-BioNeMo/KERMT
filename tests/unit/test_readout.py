@@ -95,6 +95,43 @@ def test_readout_mean_handles_zero_size_molecules_and_empty_scopes():
     assert readout(torch.randn(1, 32), torch.zeros((0, 2), dtype=torch.long)).shape == (0, 32)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize("scope_on_cuda", [False, True])
+def test_readout_mean_cuda_deterministic_matches_reference(scope_on_cuda: bool):
+    torch.manual_seed(3)
+    device = torch.device("cuda")
+    scope_cpu = torch.tensor([[1, 17], [18, 0], [18, 25], [43, 0], [43, 19]], dtype=torch.long)
+    scope = scope_cpu.to(device) if scope_on_cuda else scope_cpu
+
+    x_ref = torch.randn(62, 64, device=device, requires_grad=True)
+    x_vec_1 = x_ref.detach().clone().requires_grad_(True)
+    x_vec_2 = x_ref.detach().clone().requires_grad_(True)
+    grad_out = torch.randn(len(scope_cpu), 64, device=device)
+
+    prev_det = torch.are_deterministic_algorithms_enabled()
+    prev_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.use_deterministic_algorithms(True)
+        readout = Readout(rtype="mean", hidden_size=64).to(device)
+
+        y_ref = _reference_mean_readout(x_ref, scope)
+        (y_ref * grad_out).sum().backward()
+
+        y_vec_1 = readout(x_vec_1, scope)
+        (y_vec_1 * grad_out).sum().backward()
+
+        y_vec_2 = readout(x_vec_2, scope)
+        (y_vec_2 * grad_out).sum().backward()
+    finally:
+        torch.use_deterministic_algorithms(prev_det, warn_only=prev_warn)
+
+    assert torch.all(y_vec_1[1] == 0) and torch.all(y_vec_1[3] == 0)
+    assert torch.allclose(y_vec_1, y_ref, atol=1e-6, rtol=1e-5)
+    assert torch.allclose(x_vec_1.grad, x_ref.grad, atol=1e-6, rtol=1e-5)
+    assert torch.equal(y_vec_1, y_vec_2)
+    assert torch.equal(x_vec_1.grad, x_vec_2.grad)
+
+
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")
 def test_readout_mean_mps_matches_cpu_with_cpu_scope_tensor():
     torch.manual_seed(4)
