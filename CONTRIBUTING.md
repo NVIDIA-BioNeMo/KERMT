@@ -39,6 +39,14 @@ Thank you for your interest in contributing to this repository! Here are guideli
 
 For questions, feel free to open a discussion in the repository.
 
+## Signing Your Contributions
+
+Every contributor must sign off each commit. By signing off, you certify under the Developer Certificate of Origin below that you have the right to submit the contribution under the applicable license.
+
+Use `git commit -s -m "Describe your change"` to sign off a commit. This adds `Signed-off-by: Your Name <your@email.com>` to the commit message, using your configured Git name and email address.
+
+Commits without sign-off will not be accepted.
+
 ## Developer Certificate of Origin
 Version 1.1
 

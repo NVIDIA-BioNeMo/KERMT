@@ -5,15 +5,26 @@ channels:
   - nodefaults
 dependencies:
   - python=3.11
-  - pytorch-gpu=2.9.1
+  - pytorch-gpu=2.15.0
   - rdkit=2025.09.1
   - cuik_molmaker>=0.3
   - descriptastorus=2.7.0.4
+  # descriptastorus imports six without declaring it; python-dateutil>=4 no
+  # longer pulls it in transitively.
+  - six
+  # Direct imports previously supplied through other packages' dependencies.
+  - numpy
+  - pandas
+  - scipy
+  - tqdm
+  - psutil
   - optuna
   - scikit-learn
+  - matplotlib-base
   - tensorboard
   - wandb
   - huggingface_hub
   - setuptools>=80.0.0,<82.0.0
   - protobuf>=5.29.6
   - pytest
+  - pyyaml

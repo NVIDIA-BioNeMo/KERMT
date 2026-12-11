@@ -1,6 +1,3 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
-
 # MIT License
 
 # Copyright (c) 2021 Tencent AI Lab.  All rights reserved.
@@ -22,6 +19,22 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
+
+# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#
+# The following notice applies to NVIDIA-authored modifications only.
+# Existing third-party attribution and license notices remain applicable.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use the NVIDIA modifications except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, the NVIDIA
+# modifications are distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
 """
 Tests for model building, optimizer construction, and checkpoint utilities.
 Requires cuik_molmaker (skip if not installed).
@@ -37,7 +50,7 @@ from torch import nn
 cuik_molmaker = pytest.importorskip("cuik_molmaker")
 
 from kermt.util.utils import (
-    build_model, build_optimizer, get_ffn_layer_names, save_model_for_restart,
+    build_model, build_optimizer, get_head_param_names, save_model_for_restart,
 )
 from kermt.util.nn_utils import param_count_trainable, param_count_total
 
@@ -103,13 +116,13 @@ def test_build_model_initializes_all_params():
 
 
 # ---------------------------------------------------------------------------
-# get_ffn_layer_names
+# get_head_param_names
 # ---------------------------------------------------------------------------
 
 def test_ffn_layer_names_excludes_encoder():
     args = _minimal_finetune_args()
     model = build_model(args)
-    ffn_names = get_ffn_layer_names(model)
+    ffn_names = get_head_param_names(model)
     for name in ffn_names:
         assert "kermt" not in name, f"FFN name {name} should not contain 'kermt'"
     assert len(ffn_names) > 0
@@ -118,7 +131,7 @@ def test_ffn_layer_names_excludes_encoder():
 def test_ffn_and_encoder_cover_all_params():
     args = _minimal_finetune_args()
     model = build_model(args)
-    ffn_names = set(get_ffn_layer_names(model))
+    ffn_names = set(get_head_param_names(model))
     all_names = set(n for n, _ in model.named_parameters())
     encoder_names = all_names - ffn_names
     assert len(encoder_names) > 0, "Should have encoder params"
@@ -142,7 +155,7 @@ def test_encoder_frozen_when_fine_tune_coff_zero():
     args = _minimal_finetune_args(fine_tune_coff=0.0)
     model = build_model(args)
     build_optimizer(model, args)
-    ffn_names = set(get_ffn_layer_names(model))
+    ffn_names = set(get_head_param_names(model))
     for name, param in model.named_parameters():
         if name not in ffn_names:
             assert not param.requires_grad, f"Encoder param {name} should be frozen"
@@ -161,7 +174,7 @@ def test_encoder_frozen_near_zero_coff():
     args = _minimal_finetune_args(fine_tune_coff=1e-7)
     model = build_model(args)
     build_optimizer(model, args)
-    ffn_names = set(get_ffn_layer_names(model))
+    ffn_names = set(get_head_param_names(model))
     for name, param in model.named_parameters():
         if name not in ffn_names:
             assert not param.requires_grad, f"Encoder param {name} should be frozen"

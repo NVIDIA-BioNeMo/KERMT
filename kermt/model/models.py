@@ -1,18 +1,3 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-# http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 # MIT License
 
 # Copyright (c) 2021 Tencent AI Lab.  All rights reserved.
@@ -34,12 +19,29 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
+
+# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#
+# The following notice applies to NVIDIA-authored modifications only.
+# Existing third-party attribution and license notices remain applicable.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use the NVIDIA modifications except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, the NVIDIA
+# modifications are distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
 """
 The KERMT models for pretraining, finetuning and fingerprint generating.
 """
 from argparse import Namespace
 from typing import List, Dict, Callable, Tuple
 import math
+from collections import Counter
 
 import numpy as np
 import torch
@@ -94,6 +96,7 @@ def compute_cmim_loss(
     contrastive_temperature: float,
     normalize_gradient: bool = False,
     normalize_loss: bool = False,
+    average_latent_per_dim: bool = False,
 ) -> Dict[str, torch.Tensor]:
     """
     Compute CMIM loss (without reconstruction component).
@@ -106,7 +109,10 @@ def compute_cmim_loss(
         contrastive_temperature: temperature parameter for contrastive loss
         normalize_gradient: whether to normalize gradients by latent dimensionality
         normalize_loss: whether to normalize loss values by latent dimensionality
-        
+        average_latent_per_dim: if True, average the latent KL/prior terms over the latent
+            dimension (mean instead of sum); used by the 'concat' latent architecture and
+            takes precedence over normalize_gradient/normalize_loss.
+
     Returns:
         dictionary containing loss components:
             - cmim_loss: the CMIM loss [batch_size]
@@ -154,19 +160,27 @@ def compute_cmim_loss(
         # Batch size 1: skip contrastive loss
         log_p_k1_given_zx = torch.zeros(b, device=z_latent.device)
     
-    # KL divergence components - apply gradient normalization if enabled
-    log_q_z_given_x = normalize_loss_gradient(
-        q_z_given_x.log_prob(z_latent).sum(-1),  # [b, latent_dim] => [b]
-        z_grad_coeff,
-        normalize_gradient=normalize_gradient,
-        normalize_loss=normalize_loss,
-    )
-    log_P_z = normalize_loss_gradient(
-        P_z.log_prob(z_latent).sum(-1),  # [b, latent_dim] => [b]
-        z_grad_coeff,
-        normalize_gradient=normalize_gradient,
-        normalize_loss=normalize_loss,
-    )
+    # KL divergence components.
+    if average_latent_per_dim:
+        # Average over the latent dimension so these terms stay at the same scale as the
+        # per-token reconstruction loss (prevents the summed-over-512-dims domination that
+        # drives the encoder to the prior mode / collapse).
+        log_q_z_given_x = q_z_given_x.log_prob(z_latent).mean(-1)  # [b, latent_dim] => [b]
+        log_P_z = P_z.log_prob(z_latent).mean(-1)  # [b, latent_dim] => [b]
+    else:
+        # Sum over the latent dimension, with optional gradient/loss normalization.
+        log_q_z_given_x = normalize_loss_gradient(
+            q_z_given_x.log_prob(z_latent).sum(-1),  # [b, latent_dim] => [b]
+            z_grad_coeff,
+            normalize_gradient=normalize_gradient,
+            normalize_loss=normalize_loss,
+        )
+        log_P_z = normalize_loss_gradient(
+            P_z.log_prob(z_latent).sum(-1),  # [b, latent_dim] => [b]
+            z_grad_coeff,
+            normalize_gradient=normalize_gradient,
+            normalize_loss=normalize_loss,
+        )
     
     # CMIM loss: -[log p(k=1|z,x) + 0.5 * (log q(z|x) + log P(z))]
     cmim_loss = -(log_p_k1_given_zx + 0.5 * (log_q_z_given_x + log_P_z))  # [b]
@@ -209,7 +223,30 @@ class KERMTEmbedding(nn.Module):
                                           num_attn_head=args.num_attn_head,
                                           embedding_output_type=self.embedding_output_type,
                                           bias=args.bias,
-                                          cuda=args.cuda)
+                                          cuda=args.cuda,
+                                          # getattr, not attribute access: checkpoints and
+                                          # arg Namespaces predating these flags must fall
+                                          # back to the legacy behaviour, not crash.
+                                          attn_scope=getattr(args, 'attn_scope', 'legacy_head'),
+                                          res_connection=getattr(args, 'res_connection', False))
+
+        # Optional learnable per-readout output bias for embedding centering.
+        # Held here (under the 'kermt.*' encoder prefix) so extract_embeddings loads it,
+        # but intentionally NOT applied in forward() -- the raw readouts still feed the
+        # latent/objective. It is applied only on the extraction/output path and trained
+        # only by the zero-mean penalty (see KERMTLatentDistribution). Zero-init => no-op
+        # until trained; absent entirely when --center_embeddings is off (byte-identical).
+        self.center_embeddings = getattr(args, 'center_embeddings', False)
+        if self.center_embeddings:
+            if self.embedding_output_type == 'atom':
+                bias_names = ['atom_from_atom', 'atom_from_bond']
+            elif self.embedding_output_type == 'bond':
+                bias_names = ['bond_from_atom', 'bond_from_bond']
+            else:  # 'both'
+                bias_names = ['atom_from_atom', 'atom_from_bond', 'bond_from_atom', 'bond_from_bond']
+            self.output_bias = nn.ParameterDict(
+                {name: nn.Parameter(torch.zeros(args.hidden_size)) for name in bias_names}
+            )
 
     def forward(self, graph_batch: List) -> Dict:
         """
@@ -229,6 +266,10 @@ class KERMTEmbedding(nn.Module):
         elif self.embedding_output_type == "both":
             return {"atom_from_atom": output[0][0], "bond_from_atom": output[0][1],
                     "atom_from_bond": output[1][0], "bond_from_bond": output[1][1]}
+
+
+# Fixed latent stdev used by the 'concat' latent architecture (no variance head).
+FIXED_LATENT_STD = 1e-6
 
 
 class KERMTLatentDistribution(nn.Module):
@@ -277,10 +318,44 @@ class KERMTLatentDistribution(nn.Module):
         else:
             self.readout = Readout(rtype="mean", hidden_size=self.hidden_size)
         
-        # Linear layer to project averaged molecule embedding to mean and log_scale
-        # Output is 2 * latent_dim (half for mean, half for log_scale)
-        self.fc_mean_logscale = nn.Linear(self.hidden_size, 2 * self.latent_dim)
-        
+        # Latent architecture selection.
+        # 'gaussian' (default, backward compatible): average the encoder readouts into a single
+        #   molecule embedding and project it to (mean, log_scale).
+        # 'concat': down-project each encoder readout to an equal slice of latent_dim and
+        #   concatenate them as the mean; the stdev is fixed at FIXED_LATENT_STD (no variance
+        #   head). This forces each modality to occupy its own latent slice, discouraging the
+        #   averaged-embedding collapse seen with the gaussian head.
+        self.latent_arch = getattr(args, 'latent_arch', 'gaussian')
+
+        # Embedding centering (output-only): the zero-mean penalty computed in forward()
+        # trains only self.kermt.output_bias (encoder detached). Latent path is unchanged.
+        self.center_embeddings = getattr(args, 'center_embeddings', False)
+        self.center_loss_weight = getattr(args, 'embedding_center_loss_weight', 1.0)
+        self._last_centering_loss = None
+
+        if self.latent_arch == 'concat':
+            if self.embedding_output_type == 'both':
+                self.num_branches = 4
+            elif self.embedding_output_type in ('atom', 'bond'):
+                self.num_branches = 2
+            else:
+                raise ValueError(f"Unknown embedding_output_type: {self.embedding_output_type}")
+            if self.latent_dim % self.num_branches != 0:
+                raise ValueError(
+                    f"latent_arch='concat' requires latent_dim ({self.latent_dim}) to be divisible "
+                    f"by the number of encoder readouts ({self.num_branches})."
+                )
+            branch_dim = self.latent_dim // self.num_branches
+            self.branch_projs = nn.ModuleList(
+                [nn.Linear(self.hidden_size, branch_dim) for _ in range(self.num_branches)]
+            )
+            # Fixed stdev (as log-scale); there is no variance projection.
+            self.fixed_log_scale = math.log(FIXED_LATENT_STD)
+        else:
+            # Linear layer to project averaged molecule embedding to mean and log_scale
+            # Output is 2 * latent_dim (half for mean, half for log_scale)
+            self.fc_mean_logscale = nn.Linear(self.hidden_size, 2 * self.latent_dim)
+
     def forward(self, batch: List) -> tuple:
         """
         Forward pass to extract mean and log_scale from KERMT embeddings.
@@ -294,37 +369,65 @@ class KERMTLatentDistribution(nn.Module):
         # Get embeddings from KERMT
         embeddings = self.kermt(batch)
         
-        # Select which embeddings to use based on embedding_output_type
+        # Per-readout molecule-level embeddings, based on embedding_output_type
         if self.embedding_output_type == 'atom':
             # Use only atom embeddings (2 branches)
-            mol_emb_1 = self.readout(embeddings["atom_from_atom"], a_scope)  # [batch_size, hidden_size]
-            mol_emb_2 = self.readout(embeddings["atom_from_bond"], a_scope)  # [batch_size, hidden_size]
-            mol_emb = (mol_emb_1 + mol_emb_2) / 2  # [batch_size, hidden_size]
-            
+            branch_names = ['atom_from_atom', 'atom_from_bond']
+            branch_embs = [
+                self.readout(embeddings["atom_from_atom"], a_scope),  # [batch_size, hidden_size]
+                self.readout(embeddings["atom_from_bond"], a_scope),  # [batch_size, hidden_size]
+            ]
         elif self.embedding_output_type == 'bond':
             # Use only bond embeddings (2 branches)
-            mol_emb_1 = self.readout(embeddings["bond_from_atom"], b_scope)  # [batch_size, hidden_size]
-            mol_emb_2 = self.readout(embeddings["bond_from_bond"], b_scope)  # [batch_size, hidden_size]
-            mol_emb = (mol_emb_1 + mol_emb_2) / 2  # [batch_size, hidden_size]
-            
+            branch_names = ['bond_from_atom', 'bond_from_bond']
+            branch_embs = [
+                self.readout(embeddings["bond_from_atom"], b_scope),  # [batch_size, hidden_size]
+                self.readout(embeddings["bond_from_bond"], b_scope),  # [batch_size, hidden_size]
+            ]
         elif self.embedding_output_type == 'both':
             # Use all four embeddings (4 branches)
-            mol_emb_atom_from_atom = self.readout(embeddings["atom_from_atom"], a_scope)  # [batch_size, hidden_size]
-            mol_emb_atom_from_bond = self.readout(embeddings["atom_from_bond"], a_scope)  # [batch_size, hidden_size]
-            mol_emb_bond_from_atom = self.readout(embeddings["bond_from_atom"], b_scope)  # [batch_size, hidden_size]
-            mol_emb_bond_from_bond = self.readout(embeddings["bond_from_bond"], b_scope)  # [batch_size, hidden_size]
-            mol_emb = (mol_emb_atom_from_atom + mol_emb_atom_from_bond + 
-                      mol_emb_bond_from_atom + mol_emb_bond_from_bond) / 4  # [batch_size, hidden_size]
+            branch_names = ['atom_from_atom', 'atom_from_bond', 'bond_from_atom', 'bond_from_bond']
+            branch_embs = [
+                self.readout(embeddings["atom_from_atom"], a_scope),  # [batch_size, hidden_size]
+                self.readout(embeddings["atom_from_bond"], a_scope),  # [batch_size, hidden_size]
+                self.readout(embeddings["bond_from_atom"], b_scope),  # [batch_size, hidden_size]
+                self.readout(embeddings["bond_from_bond"], b_scope),  # [batch_size, hidden_size]
+            ]
         else:
             raise ValueError(f"Unknown embedding_output_type: {self.embedding_output_type}")
-        
-        # Project to mean and log_scale
+
+        # Embedding-centering penalty (output-only, bias-only). Pushes the batch mean of
+        # (readout + bias) to zero so the learnable bias converges to -mean(readout). The
+        # readout is detached so ONLY the bias is trained; the encoder and the latent
+        # (mean/log_scale below) are completely unaffected. Stored for the task loss to add.
+        if (self.center_embeddings and self.center_loss_weight > 0
+                and getattr(self.kermt, 'output_bias', None) is not None):
+            center = branch_embs[0].new_zeros(())
+            for name, emb in zip(branch_names, branch_embs):
+                if name in self.kermt.output_bias:
+                    debiased_mean = (emb.detach() + self.kermt.output_bias[name]).mean(dim=0)
+                    center = center + (debiased_mean * debiased_mean).mean()
+            self._last_centering_loss = self.center_loss_weight * center
+        else:
+            self._last_centering_loss = branch_embs[0].new_zeros(())
+
+        if self.latent_arch == 'concat':
+            # Down-project each readout to its latent slice and concatenate into the mean.
+            # Stdev is fixed (no variance head).
+            mean = torch.cat(
+                [proj(emb) for proj, emb in zip(self.branch_projs, branch_embs)], dim=-1
+            )  # [batch_size, latent_dim]
+            log_scale = torch.full_like(mean, self.fixed_log_scale)
+            return mean, log_scale
+
+        # gaussian: average the readouts, then project to mean and log_scale
+        mol_emb = sum(branch_embs) / len(branch_embs)  # [batch_size, hidden_size]
         params = self.fc_mean_logscale(mol_emb)  # [batch_size, 2 * latent_dim]
         mean, log_scale = params.chunk(2, dim=-1)  # Each: [batch_size, latent_dim]
-        
+
         # Clamp log_scale to prevent numerical instability
         log_scale = torch.clamp(log_scale, min=self.min_log_scale)
-        
+
         return mean, log_scale
     
     def sample(self, batch: List, return_params: bool = False):
@@ -710,6 +813,18 @@ class SMILESTransformerDecoder(nn.Module):
         return loss_per_sample, total_loss, accuracy_per_sample, total_accuracy
 
 
+# VocabPredictionModule.compute_loss() used to construct these fresh on every call (every
+# training step) even though none of them carry any learnable parameters or other state --
+# calling any instance of nn.NLLLoss/nn.MSELoss/nn.BCEWithLogitsLoss/nn.Sigmoid with the same
+# reduction mode on the same inputs returns identical values. Built once at import time and
+# reused instead.
+_AV_TASK_LOSS = nn.NLLLoss(ignore_index=0, reduction="mean")
+_FG_TASK_LOSS = nn.BCEWithLogitsLoss(reduction="mean")
+_AV_TASK_DIST_LOSS = nn.MSELoss(reduction="mean")
+_FG_TASK_DIST_LOSS = nn.MSELoss(reduction="mean")
+_SIGMOID = nn.Sigmoid()
+
+
 class VocabPredictionModule(nn.Module):
     """
     Modular vocabulary prediction heads for GROVER pretraining.
@@ -758,6 +873,37 @@ class VocabPredictionModule(nn.Module):
         }
     
     @staticmethod
+    @torch.no_grad()
+    def compute_vocab_accuracy(preds: Dict, targets: Dict) -> Dict:
+        """
+        Top-1 accuracy of the contextual-property (vocab) tasks over the selected targets.
+
+Worth watching during pretraining. The contextual-property label is a
+        deterministic function of the target atom's or bond's immediate neighbourhood,
+        which the encoder can see, so the task is solvable from local information alone.
+        If this accuracy saturates near 1.0 early on, the vocab objective has stopped
+        contributing gradient and the run is effectively training on the remaining terms.
+
+        :param preds: predictions from forward().
+        :param targets: dict with av_task / bv_task targets. Index 0 is the padding /
+        not-selected sentinel, and is the ignore_index of the NLLLoss above.
+        :return: dict of branch name -> accuracy, for the branches that ran.
+        """
+        accuracies = {}
+        for task in ("av_task", "bv_task"):
+            target = targets[task]
+            selected = target != 0
+            n_selected = int(selected.sum())
+            if n_selected == 0:
+                continue
+            for branch, pred in zip(("from_atom", "from_bond"), preds[task]):
+                if pred is None:
+                    continue
+                correct = (pred[selected].argmax(dim=1) == target[selected]).sum()
+                accuracies[f"{task}_{branch}"] = correct.item() / n_selected
+        return accuracies
+
+    @staticmethod
     def compute_loss(preds: Dict, targets: Dict, dist_coff: float = 0.1) -> Tuple:
         """
         Compute vocabulary prediction losses.
@@ -767,11 +913,11 @@ class VocabPredictionModule(nn.Module):
         :param dist_coff: disagreement coefficient
         :return: tuple of (overall_loss, av_loss, bv_loss, fg_loss, av_dist_loss, bv_dist_loss, fg_dist_loss)
         """
-        av_task_loss = nn.NLLLoss(ignore_index=0, reduction="mean")
-        fg_task_loss = nn.BCEWithLogitsLoss(reduction="mean")
-        av_task_dist_loss = nn.MSELoss(reduction="mean")
-        fg_task_dist_loss = nn.MSELoss(reduction="mean")
-        sigmoid = nn.Sigmoid()
+        av_task_loss = _AV_TASK_LOSS
+        fg_task_loss = _FG_TASK_LOSS
+        av_task_dist_loss = _AV_TASK_DIST_LOSS
+        fg_task_dist_loss = _FG_TASK_DIST_LOSS
+        sigmoid = _SIGMOID
 
         av_atom_loss, av_bond_loss, av_dist_loss = 0.0, 0.0, 0.0
         fg_atom_from_atom_loss, fg_atom_from_bond_loss, fg_atom_dist_loss = 0.0, 0.0, 0.0
@@ -923,6 +1069,7 @@ class KermtCMIMTask(nn.Module):
         recon_loss_weight = args.reconstruction_loss_weight
         normalize_gradient = args.normalize_gradient
         normalize_loss = args.normalize_loss
+        average_latent_per_dim = getattr(args, 'latent_arch', 'gaussian') == 'concat'
         compute_accuracy = args.tensorboard or bool(getattr(args, 'wandb_project', None))
 
         def loss_func(preds: Dict[str, torch.Tensor], targets=None):
@@ -950,9 +1097,10 @@ class KermtCMIMTask(nn.Module):
                 mean, log_scale, z_latent,
                 contrastive_temperature=self.contrastive_temperature,
                 normalize_gradient=normalize_gradient,
-                normalize_loss=normalize_loss
+                normalize_loss=normalize_loss,
+                average_latent_per_dim=average_latent_per_dim
             )
-            
+
             # Extract CMIM loss components
             cmim_loss = loss_dict["cmim_loss"]  # [batch_size]
             log_p_k1_given_zx = loss_dict["log_p_k1_given_zx"]  # [batch_size]
@@ -971,7 +1119,13 @@ class KermtCMIMTask(nn.Module):
             # Combine losses: Total = CMIM + weight * Reconstruction
             # CMIM loss is already per-sample, reconstruction loss is also per-sample
             overall_loss = cmim_loss.mean() + recon_loss_weight * recon_loss_mean
-            
+
+            # Add the output-only embedding-centering penalty (trains only the readout bias;
+            # None/0 when --center_embeddings is off, so this is a no-op in that case).
+            centering_loss = preds.get("centering_loss", None)
+            if centering_loss is not None:
+                overall_loss = overall_loss + centering_loss
+
             # Compute mean for logging
             cmim_loss_mean = cmim_loss.mean()
             log_p_k1_given_zx_mean = log_p_k1_given_zx.mean()
@@ -1030,7 +1184,9 @@ class KermtCMIMTask(nn.Module):
             "z_latent": z_latent,
             "decoder_logits": decoder_logits,
             "decoder_target": batch["decoder_target"],
-            "decoder_padding_mask": decoder_padding_mask
+            "decoder_padding_mask": decoder_padding_mask,
+            # Output-only embedding-centering penalty (0 when --center_embeddings is off)
+            "centering_loss": self.latent_dist._last_centering_loss,
         }
 
 
@@ -1112,6 +1268,7 @@ class KermtHybridTask(nn.Module):
         recon_loss_weight = args.reconstruction_loss_weight
         normalize_gradient = args.normalize_gradient
         normalize_loss = args.normalize_loss
+        average_latent_per_dim = getattr(args, 'latent_arch', 'gaussian') == 'concat'
         compute_accuracy = args.tensorboard or bool(getattr(args, 'wandb_project', None))
         dist_coff = args.dist_coff
         vocab_loss_weight = self.vocab_loss_weight
@@ -1137,7 +1294,8 @@ class KermtHybridTask(nn.Module):
                 mean, log_scale, z_latent,
                 contrastive_temperature=self.contrastive_temperature,
                 normalize_gradient=normalize_gradient,
-                normalize_loss=normalize_loss
+                normalize_loss=normalize_loss,
+                average_latent_per_dim=average_latent_per_dim
             )
             
             cmim_loss = loss_dict["cmim_loss"]
@@ -1163,7 +1321,13 @@ class KermtHybridTask(nn.Module):
             
             # === Combined Loss ===
             overall_loss = cmim_total + vocab_loss_weight * vocab_overall
-            
+
+            # Add the output-only embedding-centering penalty (trains only the readout bias;
+            # None/0 when --center_embeddings is off, so this is a no-op in that case).
+            centering_loss = preds.get("centering_loss", None)
+            if centering_loss is not None:
+                overall_loss = overall_loss + centering_loss
+
             # Return all components for logging
             # Order: (overall, cmim_total, recon, cmim_only, log_p_k1, log_q_z, log_P_z, recon_acc,
             #         vocab_total, av, bv, fg, av_dist, bv_dist, fg_dist)
@@ -1237,6 +1401,8 @@ class KermtHybridTask(nn.Module):
             "decoder_logits": decoder_logits,
             "decoder_target": batch["decoder_target"],
             "decoder_padding_mask": decoder_padding_mask,
+            # Output-only embedding-centering penalty (0 when --center_embeddings is off)
+            "centering_loss": self.latent_dist._last_centering_loss,
             # Vocab outputs
             "vocab_preds": vocab_preds
         }
@@ -1302,6 +1468,34 @@ class KermtFpGeneration(nn.Module):
         return fp
 
 
+def regression_pred_loss(args) -> nn.Module:
+    """
+    The per-target regression loss, selected by --loss_function.
+
+    mse is the historical default. It is a poor match for a run selected and scored on st_rae,
+    which is an absolute-error metric: squared error weights a 2-log miss four times as heavily
+    as two 1-log misses, while the scoring metric weights them equally.
+
+    getattr defaults keep this working for Namespaces rebuilt from checkpoints written before
+    these flags existed.
+    """
+    name = getattr(args, 'loss_function', 'mse')
+    if name == 'mse':
+        return nn.MSELoss(reduction='none')
+    if name == 'mae':
+        return nn.L1Loss(reduction='none')
+    if name == 'huber':
+        return nn.HuberLoss(reduction='none', delta=getattr(args, 'huber_delta', 1.0))
+    if name == 'st_rae':
+        # The BASE of the st_rae metric. st_rae is max(0, |y - p| - h) with h the credible
+        # interval half-width, so the elementwise base is L1 and the dead zone is subtracted in
+        # get_loss_func, where the per-batch half-widths are in scope. Returning L1 here rather
+        # than raising means a caller that forgets the half-widths would silently train plain
+        # MAE -- so modify_train_args refuses st_rae without --train_bounds_path.
+        return nn.L1Loss(reduction='none')
+    raise ValueError(f'Unknown --loss_function "{name}"; expected mse, mae, huber or st_rae.')
+
+
 class KermtFinetuneTask(nn.Module):
     """
     The finetune
@@ -1314,6 +1508,18 @@ class KermtFinetuneTask(nn.Module):
 
         self.kermt = KERMTEmbedding(args)
 
+        # Which KERMTEmbedding outputs to use (1 or 2 keys). Defaults to the historical
+        # atom_from_atom + atom_from_bond behavior for backward compatibility with old checkpoints.
+        self.readout_keys = list(getattr(args, 'finetune_readout_keys', ['atom_from_atom', 'atom_from_bond']))
+
+        # Head dropout, resolved once. args.dropout drives the PRETRAINED TRUNK as well -- message
+        # passing, attention weights, four PositionwiseFeedForward blocks and four
+        # SublayerConnections all read it -- so using it to regularise the head also perturbs an
+        # encoder pretrained at a different rate. --ffn_dropout separates the two; unset means
+        # "same as the trunk", which is the historical behaviour.
+        _ffn_dropout = getattr(args, 'ffn_dropout', None)
+        self.ffn_dropout = args.dropout if _ffn_dropout is None else float(_ffn_dropout)
+
         if args.self_attention:
             self.readout = Readout(rtype="self_attention", hidden_size=self.hidden_size,
                                    attn_hidden=args.attn_hidden,
@@ -1325,33 +1531,69 @@ class KermtFinetuneTask(nn.Module):
             ffn_output_size = args.ffn_task_specific_hidden_size
         else:
             ffn_output_size = args.output_size
+
+        # First branch FFN is always created; second branch only when 2 keys are requested.
         self.mol_atom_from_atom_ffn = self.create_ffn(args, ffn_output_size)
-        self.mol_atom_from_bond_ffn = self.create_ffn(args, ffn_output_size)
+        if len(self.readout_keys) == 2:
+            self.mol_atom_from_bond_ffn = self.create_ffn(args, ffn_output_size)
+        else:
+            self.mol_atom_from_bond_ffn = None
+
+        # getattr: build_model is called with hand-built Namespaces by tests and helpers that
+        # predate --task_groups. A real run always has it from the parser.
+        task_groups = getattr(args, 'task_groups', None)
+        if task_groups is not None:
+            self.tasks_per_group = Counter(task_groups)
+            groups = list(self.tasks_per_group.keys())
+        else:
+            self.tasks_per_group = {i: 1 for i in range(args.num_tasks)}
+            groups = list(range(args.num_tasks))
+
+        # The head carries group COUNTS, never task indices: _run_readout_branch hstacks one block
+        # per group in `groups` order, so prediction column j lines up with target column j only if
+        # every group id occupies a CONTIGUOUS RUN of task columns. Nothing downstream re-checks
+        # this -- the loss, the metrics and the bounds side-car are all positional -- so a grouping
+        # like `0 1 0 1` would train and score with permuted endpoints and never say a word.
+        #
+        # The assertion this replaces, num_tasks == sum(tasks_per_group.values()), reduced to
+        # num_tasks == len(task_groups) because the values of a Counter sum to the length of what
+        # was counted. That length check is real and is kept below; what it could not see is the
+        # arrangement.
+        if task_groups is not None:
+            if len(task_groups) != args.num_tasks:
+                raise ValueError(f'--task_groups has {len(task_groups)} entries but the data '
+                                 f'has {args.num_tasks} task(s); one entry per task column.')
+            self.group_index = [[i for i, g in enumerate(task_groups) if g == gid]
+                                for gid in groups]
+            for gid, idx in zip(groups, self.group_index):
+                if idx != list(range(idx[0], idx[0] + len(idx))):
+                    raise ValueError(
+                        f'--task_groups: group {gid} occupies task columns {idx}, which is not a '
+                        f'contiguous run. Predictions are emitted one group-block at a time and '
+                        f'matched to targets by position, so a split group would silently score '
+                        f'the wrong endpoints. Reorder the table\'s task columns instead.')
+        else:
+            self.group_index = [[i] for i in range(args.num_tasks)]
 
         if args.ffn_num_task_specific_layers > 0:
-            self.mol_atom_from_atom_ffn_task_specific = nn.ModuleList([self.create_task_specific_ffn(ffn_output_size, args.ffn_num_task_specific_layers,  args.ffn_task_specific_hidden_size, args.dropout, args.activation) for _ in range(args.num_tasks)])
-
-            self.mol_atom_from_bond_ffn_task_specific = nn.ModuleList([self.create_task_specific_ffn(ffn_output_size, args.ffn_num_task_specific_layers,  args.ffn_task_specific_hidden_size, args.dropout, args.activation) for _ in range(args.num_tasks)])
+            self.mol_atom_from_atom_ffn_task_specific = nn.ModuleList([self.create_task_specific_ffn(ffn_output_size, self.tasks_per_group[igroup], args.ffn_num_task_specific_layers, args.ffn_task_specific_hidden_size, self.ffn_dropout, args.activation) for igroup in groups])
+            if len(self.readout_keys) == 2:
+                self.mol_atom_from_bond_ffn_task_specific = nn.ModuleList([self.create_task_specific_ffn(ffn_output_size, self.tasks_per_group[igroup], args.ffn_num_task_specific_layers, args.ffn_task_specific_hidden_size, self.ffn_dropout, args.activation) for igroup in groups])
+            else:
+                self.mol_atom_from_bond_ffn_task_specific = None
         else:
             self.mol_atom_from_atom_ffn_task_specific = None
             self.mol_atom_from_bond_ffn_task_specific = None
-    
-
-
-        #self.ffn = nn.ModuleList()
-        #self.ffn.append(self.mol_atom_from_atom_ffn)
-        #self.ffn.append(self.mol_atom_from_bond_ffn)
 
         self.classification = args.dataset_type == 'classification'
         if self.classification:
             self.sigmoid = nn.Sigmoid()
 
-
-    def create_task_specific_ffn(self, input_size: int, num_layers: int, hidden_size: int, dropout, activation):
+    def create_task_specific_ffn(self, input_size: int, output_size: int, num_layers: int, hidden_size: int, dropout: float, activation: str):
         dropout_layer = nn.Dropout(dropout)
         activation_layer = get_activation_function(activation)
         if num_layers == 1:
-            ffn_ts = [dropout_layer, nn.Linear(input_size, 1)]
+            ffn_ts = [dropout_layer, nn.Linear(input_size, output_size)]
         else:
             ffn_ts = []
             for _ in range(num_layers - 1):
@@ -1363,11 +1605,10 @@ class KermtFinetuneTask(nn.Module):
             ffn_ts.extend([
                 activation_layer,
                 dropout_layer,
-                nn.Linear(hidden_size, 1)
+                nn.Linear(hidden_size, output_size)
             ])
 
         return nn.Sequential(*ffn_ts)
-
 
     def create_ffn(self, args: Namespace, output_size: int):
         """
@@ -1377,7 +1618,7 @@ class KermtFinetuneTask(nn.Module):
         """
         # Default ffn_hidden_size to hidden_size if not specified
         ffn_hidden_size = args.ffn_hidden_size if args.ffn_hidden_size is not None else args.hidden_size
-        
+
         # Note: args.features_dim is set according the real loaded features data
         if args.features_only:
             first_linear_dim = args.features_size + args.features_dim
@@ -1393,9 +1634,9 @@ class KermtFinetuneTask(nn.Module):
                 # TODO(sveccham): Verify that this is correct.
                 first_linear_dim = args.hidden_size + args.features_size
 
-        dropout = nn.Dropout(args.dropout)
+        dropout = nn.Dropout(self.ffn_dropout)
         activation = get_activation_function(args.activation)
-        
+
         # Create FFN layers
         if args.ffn_num_layers == 1:
             ffn = [
@@ -1424,16 +1665,31 @@ class KermtFinetuneTask(nn.Module):
 
     @staticmethod
     def get_loss_func(args):
-        def loss_func(preds, targets,
+        def loss_func(preds, targets, half_width=None,
                       dt=args.dataset_type,
                       dist_coff=args.dist_coff):
 
             if dt == 'classification':
                 pred_loss = nn.BCEWithLogitsLoss(reduction='none')
             elif dt == 'regression':
-                pred_loss = nn.MSELoss(reduction='none')
+                pred_loss = regression_pred_loss(args)
             else:
                 raise ValueError(f'Dataset type "{args.dataset_type}" not supported.')
+
+            # THE DEAD ZONE, for --loss_function st_rae. The st_rae metric forgives any
+            # prediction landing inside a molecule's credible interval, so the per-cell loss is
+            # max(0, |y - p| - h). It is applied PER BRANCH, before the two-branch sum below:
+            # clamping the summed loss would compute max(0, l1_a + l1_b + dist - h), which is a
+            # different function and is not the metric.
+            #
+            # This is also, for free, a censoring-aware loss: the widest intervals sit exactly
+            # on the compounds whose dose-response curve was never really determined. Forgiving
+            # those is the point, not a side effect.
+            if half_width is not None:
+                _base_loss = pred_loss
+
+                def pred_loss(p, t, _b=_base_loss, _h=half_width):   # noqa: F811
+                    return torch.clamp(_b(p, t) - _h, min=0.0)
 
             # print(type(preds))
             # TODO: Here, should we need to involve the model status? Using len(preds) is just a hack.
@@ -1453,67 +1709,84 @@ class KermtFinetuneTask(nn.Module):
 
         return loss_func
 
-    def forward(self, batch, features_batch):
-        _, _, _, _, _, a_scope, _, _ = batch
+    def _run_readout_branch(self, key, ffn, ffn_task_specific, output, a_scope, b_scope, features_batch):
+        """
+        Compute the FFN output for a single KERMTEmbedding readout key.
+
+        atom_from_* embeddings are aggregated over a_scope, bond_from_* over b_scope. When a
+        task-specific FFN ModuleList is provided, the per-task heads are concatenated.
+        """
+        scope = a_scope if key.startswith('atom_from') else b_scope
+        mol_output = self.readout(output[key], scope)
+
+        # A checkpoint pretrained with --center_embeddings carries a learned per-readout bias,
+        # approximately the negated embedding mean. Pretraining trains it through the zero-mean
+        # penalty but deliberately does not apply it in forward; the extraction path in
+        # task/extract_embeddings.py does. Apply it here too, so finetuning consumes the same
+        # centered embeddings the checkpoint was pretrained to produce rather than the uncentered
+        # ones -- otherwise load_checkpoint restores every kermt.output_bias.* tensor and nothing
+        # ever reads them, which is silent.
+        #
+        # Keyed off the loop's `key` rather than the two hardcoded atom_from_* names, so the
+        # bond_from_* branches and single-key --finetune_readout_keys configs are covered too.
+        # KERMTEmbedding builds output_bias only when the checkpoint has it, so this is a no-op
+        # for every uncentered backbone. Applied after the readout and before the feature concat,
+        # matching the extraction path exactly.
+        output_bias = getattr(self.kermt, 'output_bias', None)
+        if output_bias is not None and key in output_bias:
+            mol_output = mol_output + output_bias[key]
+
+        if features_batch is not None:
+            mol_output = torch.cat([mol_output, features_batch], 1)
+        ffn_output = ffn(mol_output)
+        if ffn_task_specific is not None:
+            task_preds = [task_layer(ffn_output) for task_layer in ffn_task_specific]
+            return torch.hstack(task_preds)
+        return ffn_output
+
+    def forward_branches(self, batch, features_batch):
+        """
+        Per-readout-key trunk outputs, with no train/eval collapse and no sigmoid.
+
+        Returns a list of 1 or 2 tensors of shape (batch, output_size). forward() below is the
+        collapsing wrapper.
+        """
+
+        _, _, _, _, _, a_scope, b_scope, _ = batch
 
         output = self.kermt(batch)
-        # Share readout
-        mol_atom_from_bond_output = self.readout(output["atom_from_bond"], a_scope)
-        mol_atom_from_atom_output = self.readout(output["atom_from_atom"], a_scope)
 
         if features_batch[0] is not None:
             features_batch = torch.from_numpy(np.stack(features_batch)).float()
             if self.iscuda:
                 features_batch = features_batch.cuda()
-            features_batch = features_batch.to(output["atom_from_atom"])
+            features_batch = features_batch.to(output[self.readout_keys[0]])
             if len(features_batch.shape) == 1:
                 features_batch = features_batch.view([1, features_batch.shape[0]])
         else:
             features_batch = None
 
+        out0 = self._run_readout_branch(self.readout_keys[0], self.mol_atom_from_atom_ffn,
+                                        self.mol_atom_from_atom_ffn_task_specific,
+                                        output, a_scope, b_scope, features_batch)
+        outputs = [out0]
+        if len(self.readout_keys) == 2:
+            out1 = self._run_readout_branch(self.readout_keys[1], self.mol_atom_from_bond_ffn,
+                                            self.mol_atom_from_bond_ffn_task_specific,
+                                            output, a_scope, b_scope, features_batch)
+            outputs.append(out1)
+        return outputs
 
-        if features_batch is not None:
-            mol_atom_from_atom_output = torch.cat([mol_atom_from_atom_output, features_batch], 1)
-            mol_atom_from_bond_output = torch.cat([mol_atom_from_bond_output, features_batch], 1)
+    def forward(self, batch, features_batch):
+        outputs = self.forward_branches(batch, features_batch)
 
         if self.training:
-            atom_ffn_output = self.mol_atom_from_atom_ffn(mol_atom_from_atom_output)
-            bond_ffn_output = self.mol_atom_from_bond_ffn(mol_atom_from_bond_output)
-            atom_preds = []
-            bond_preds = []
-            if self.mol_atom_from_atom_ffn_task_specific is not None: # TODO
-                for _, task_layer in enumerate(self.mol_atom_from_atom_ffn_task_specific):
-                    atom_preds.append(task_layer(atom_ffn_output))
-                for _, task_layer in enumerate(self.mol_atom_from_bond_ffn_task_specific):
-                    bond_preds.append(task_layer(bond_ffn_output))
-                return torch.hstack(atom_preds), torch.hstack(bond_preds)
-            else:
-                return atom_ffn_output, bond_ffn_output
-        else:
-            atom_ffn_output = self.mol_atom_from_atom_ffn(mol_atom_from_atom_output)
-            bond_ffn_output = self.mol_atom_from_bond_ffn(mol_atom_from_bond_output)
+            if len(outputs) == 1:
+                return outputs[0]
+            return outputs[0], outputs[1]
 
-            if self.mol_atom_from_atom_ffn_task_specific is not None:
-                atom_preds_list = []
-                bond_preds_list = []
-                for _, task_layer in enumerate(self.mol_atom_from_atom_ffn_task_specific):
-                    atom_preds_list.append(task_layer(atom_ffn_output))
-                for _, task_layer in enumerate(self.mol_atom_from_bond_ffn_task_specific):
-                    bond_preds_list.append(task_layer(bond_ffn_output))
-                atom_preds = torch.hstack(atom_preds_list)
-                bond_preds = torch.hstack(bond_preds_list)
-                if self.classification:
-                    atom_preds = self.sigmoid(atom_preds)
-                    bond_preds = self.sigmoid(bond_preds)
-                    output = (atom_preds + bond_preds) / 2
-                else:
-                    output = (atom_preds + bond_preds) / 2
-            else:
-                if self.classification:
-                    atom_ffn_output = self.sigmoid(atom_ffn_output)
-                    bond_ffn_output = self.sigmoid(bond_ffn_output)
-                    output = (atom_ffn_output + bond_ffn_output) / 2
-                else:
-                    output = (atom_ffn_output + bond_ffn_output) / 2
-
-        return output
+        if self.classification:
+            outputs = [self.sigmoid(o) for o in outputs]
+        if len(outputs) == 1:
+            return outputs[0]
+        return (outputs[0] + outputs[1]) / 2

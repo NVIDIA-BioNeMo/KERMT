@@ -1,4 +1,7 @@
 #!/usr/bin/env python
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """Encode sampled dataset SMILES to embeddings using KERMT encoder.
 
 Reads a CSV with (smiles, source) columns from sample_datasets.py,

@@ -28,7 +28,7 @@ Mitigation: Review and scan skill before deployment. <br>
 - [Released Models](references/released-models.md) <br>
 - [Multitask finetuning and acceleration of chemical pretrained models (arXiv)](https://arxiv.org/abs/2510.12719) <br>
 - [Self-Supervised Graph Transformer on Large-Scale Molecular Data (GROVER, arXiv)](https://arxiv.org/abs/2007.02835) <br>
-- [NV-KERMT-70M-v2 on Hugging Face](https://huggingface.co/nvidia/NV-KERMT-70M-v2) <br>
+- [NV-KERMT-70M-v2-1 on Hugging Face](https://huggingface.co/nvidia/NV-KERMT-70M-v2-1) <br>
 
 
 ## Skill Output: <br>

@@ -361,7 +361,7 @@ kermt_run() {
   while IFS= read -r line; do git_args+=("$line"); done < <(_kermt_git_env_flags)
   local hf_args=()
   while IFS= read -r line; do hf_args+=("$line"); done < <(_kermt_hf_env_flags)
-  docker run --rm --gpus "$KERMT_GPUS" \
+  docker run --rm --gpus "$KERMT_GPUS" --ipc=host \
     --user "$(id -u):$(id -g)" \
     -v "$KERMT_REPO:/workspace" \
     -v "$_kermt_bundle_dir:/skill:ro" \
@@ -408,7 +408,7 @@ kermt_run_detached() {
   while IFS= read -r line; do git_args+=("$line"); done < <(_kermt_git_env_flags)
   local hf_args=()
   while IFS= read -r line; do hf_args+=("$line"); done < <(_kermt_hf_env_flags)
-  cid=$(docker run -d --gpus "$KERMT_GPUS" \
+  cid=$(docker run -d --gpus "$KERMT_GPUS" --ipc=host \
     --user "$(id -u):$(id -g)" \
     --name "$name" \
     -v "$KERMT_REPO:/workspace" \

@@ -57,10 +57,11 @@ def _vocab_module_keys(atom_size: int = 311, bond_size: int = 539) -> dict[str, 
 
 
 def _latent_decoder_keys(smiles_size: int = 60) -> dict[str, torch.Tensor]:
+    """Gaussian latent head + decoder. `fc_mean_logscale` is the real layer name
+    (kermt/model/models.py); _infer_latent_arch keys off it."""
     return {
-        "latent_dist.mean_layer.weight": torch.zeros(800, 800),
-        "latent_dist.mean_layer.bias": torch.zeros(800),
-        "latent_dist.logvar_layer.weight": torch.zeros(800, 800),
+        "latent_dist.fc_mean_logscale.weight": torch.zeros(800, 800),
+        "latent_dist.fc_mean_logscale.bias": torch.zeros(800),
         "decoder.embedding.weight": torch.zeros(smiles_size, 800),
         "decoder.output_projection.weight": torch.zeros(smiles_size, 800),
         "decoder.transformer.0.weight": torch.zeros(800, 800),
@@ -396,3 +397,87 @@ def test_vocab_sizes_encoder_only_grover_all_none(tmp_path: Path) -> None:
     code, out = _run(ckpt, "upgrade_to_hybrid")
     assert code == 0
     assert out["vocab_sizes"] == {"atom": None, "bond": None, "smiles": None}
+
+
+# ---------------------------------------------------------------------------
+# Encoder-correction flags. run_pretrain_local.py forces all five from the
+# checkpoint, so the validator has to be able to report them; when it couldn't,
+# continue-pretrain refused every checkpoint that exists.
+# ---------------------------------------------------------------------------
+
+ENCODER_FIX_KEYS = (
+    "attn_scope", "dyn_depth_share", "zero_pad_row", "attach_fea",
+    "encode_dyn_depth",
+)
+
+
+def test_arch_reports_encoder_fix_flags_from_args(tmp_path: Path) -> None:
+    sd = {**_encoder_keys(), **_vocab_module_keys()}
+    args = _make_args(
+        attn_scope="graph_node", dyn_depth_share="per_head",
+        zero_pad_row=True, attach_fea=False, encode_dyn_depth=False,
+    )
+    ckpt = _write_ckpt(tmp_path, sd, args=args)
+    code, out = _run(ckpt, "continue_pretrain")
+    assert code == 0, out
+    assert out["arch"]["attn_scope"] == "graph_node"
+    assert out["arch"]["dyn_depth_share"] == "per_head"
+    assert out["arch"]["zero_pad_row"] is True
+    assert out["arch"]["attach_fea"] is False
+
+
+def test_arch_encoder_fix_flags_are_none_for_a_pre_flag_ckpt(
+    tmp_path: Path
+) -> None:
+    """A ckpt saved before the flags existed carries no value. The validator
+    reports None (rather than guessing); run_pretrain_local.py backfills the
+    legacy default. Reporting a guess here would be worse than reporting
+    nothing — three of the five change no parameter shape."""
+    sd = {**_encoder_keys(), **_vocab_module_keys()}
+    ckpt = _write_ckpt(tmp_path, sd, args=_make_args())
+    code, out = _run(ckpt, "continue_pretrain")
+    assert code == 0, out
+    for k in ENCODER_FIX_KEYS:
+        assert k in out["arch"], f"{k} missing from arch block entirely"
+        assert out["arch"][k] is None, (k, out["arch"][k])
+
+
+def _concat_latent_keys(smiles_size: int = 60) -> dict[str, torch.Tensor]:
+    """Concat latent head: one projection per encoder readout, no variance head."""
+    keys = {
+        "decoder.embedding.weight": torch.zeros(smiles_size, 800),
+        "decoder.output_projection.weight": torch.zeros(smiles_size, 800),
+    }
+    for i in range(4):
+        keys[f"latent_dist.branch_projs.{i}.weight"] = torch.zeros(200, 800)
+        keys[f"latent_dist.branch_projs.{i}.bias"] = torch.zeros(200)
+    return keys
+
+
+def test_latent_arch_inferred_as_gaussian(tmp_path: Path) -> None:
+    """latent_arch postdates every cmim/hybrid ckpt in circulation, so it has to
+    be recovered from the latent head's parameters."""
+    sd = {**_encoder_keys(), **_vocab_module_keys(), **_latent_decoder_keys()}
+    ckpt = _write_ckpt(tmp_path, sd, args=_make_args())
+    code, out = _run(ckpt, "continue_pretrain")
+    assert code == 0, out
+    assert out["saved_args"]["latent_arch"] == "gaussian", out["saved_args"]
+    assert any("latent_arch" in w for w in out["warnings"]), out["warnings"]
+
+
+def test_latent_arch_inferred_as_concat(tmp_path: Path) -> None:
+    """The direction that matters: defaulting to gaussian here would rebuild a
+    concat checkpoint with the wrong latent head."""
+    sd = {**_encoder_keys(), **_vocab_module_keys(), **_concat_latent_keys()}
+    ckpt = _write_ckpt(tmp_path, sd, args=_make_args())
+    code, out = _run(ckpt, "continue_pretrain")
+    assert code == 0, out
+    assert out["saved_args"]["latent_arch"] == "concat", out["saved_args"]
+
+
+def test_explicit_latent_arch_is_not_overwritten(tmp_path: Path) -> None:
+    sd = {**_encoder_keys(), **_vocab_module_keys(), **_latent_decoder_keys()}
+    ckpt = _write_ckpt(tmp_path, sd, args=_make_args(latent_arch="concat"))
+    code, out = _run(ckpt, "continue_pretrain")
+    assert code == 0, out
+    assert out["saved_args"]["latent_arch"] == "concat", out["saved_args"]

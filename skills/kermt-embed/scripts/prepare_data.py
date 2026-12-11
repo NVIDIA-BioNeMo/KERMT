@@ -162,8 +162,8 @@ def _resolve_smiles_column(csv_path: Path, explicit_value: int | None) -> int:
          `--smiles-column N`.
 
     Real datasets routinely place SMILES at column index ≠ 0
-    (e.g. openadmet's all.csv has "Molecule Name" at col 0 and "SMILES"
-    at col 1). Auto-detection prevents the silent 0-row-clean failure
+    (e.g. a CSV with "Molecule Name" at col 0 and "SMILES" at col 1).
+    Auto-detection prevents the silent 0-row-clean failure
     mode where every row gets rejected because col 0 doesn't parse as
     a SMILES string.
     """

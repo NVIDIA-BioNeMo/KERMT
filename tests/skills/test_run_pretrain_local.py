@@ -136,6 +136,7 @@ def _make_validator_out(
         # the missing-field error path overwrite this block explicitly.
         "saved_args": (
             {
+                "latent_arch": "gaussian",
                 "latent_dim": 800,
                 "decoder_num_layers": 3,
                 "decoder_num_attention_heads": 8,
@@ -1137,3 +1138,175 @@ def test_end_to_end_resume_picks_up_mid_run(tmp_path: Path) -> None:
         "expected sampler-skip log line for mid-epoch resume, "
         f"got log:\n{log_text[:2000]}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Encoder-correction flags: the runner requires all five, but neither a
+# checkpoint predating them nor defaults_pretrain.json's `arch` block carries
+# a value. Both must backfill to the legacy default rather than emitting the
+# literal string "None", which pretrain_ddp.py's `choices=` rejects.
+# ---------------------------------------------------------------------------
+
+def _argv_of(out: dict) -> list[str]:
+    return out["manifest"]["argv"]
+
+
+def _flag_value(argv: list[str], flag: str) -> str | None:
+    """Value following `flag`, or None when the flag isn't present."""
+    return argv[argv.index(flag) + 1] if flag in argv else None
+
+
+@pytest.mark.parametrize("mode", ["vocab", "cmim", "hybrid"])
+def test_from_scratch_argv_never_contains_a_stringified_none(
+    tmp_path: Path, mode: str
+) -> None:
+    """Regression guard: `arch.get(k, legacy)` returns None when the key exists
+    holding None, so every from-scratch run emitted `--attn_scope None` and died
+    at argparse. No argv token should ever be the literal "None"."""
+    prep = _make_prepare_manifest(tmp_path)
+    code, out = _run(
+        "--from-scratch", "--pretrain-target-mode", mode,
+        "--prepare-manifest", str(prep),
+        "--out", str(tmp_path / "run"), "--gpus", "0", "--dry-run",
+    )
+    assert code == 0, out
+    argv = _argv_of(out)
+    assert "None" not in argv, [a for a in argv if a == "None"] and argv
+
+
+def test_from_scratch_backfills_encoder_fixes_to_legacy(tmp_path: Path) -> None:
+    """A from-scratch run omits the encoder flags whose legacy value is also the
+    argparse default, and passes --zero_pad_row explicitly: its argparse default
+    flipped to ON on 2026-09-18, and defaults_pretrain.json states it, so new
+    pretrains get the fix by choice rather than by omission."""
+    prep = _make_prepare_manifest(tmp_path)
+    code, out = _run(
+        "--from-scratch", "--pretrain-target-mode", "vocab",
+        "--prepare-manifest", str(prep),
+        "--out", str(tmp_path / "run"), "--gpus", "0", "--dry-run",
+    )
+    assert code == 0, out
+    argv = _argv_of(out)
+    for flag in ("--attn_scope", "--dyn_depth_share",
+                 "--attach_fea", "--encode_dyn_depth"):
+        assert flag not in argv, f"{flag} should be omitted at its legacy value"
+    assert "--zero_pad_row" in argv and "--no-zero_pad_row" not in argv
+
+
+def test_continue_pretrain_backfills_encoder_fixes_for_legacy_ckpt(
+    tmp_path: Path
+) -> None:
+    """A ckpt saved before the flags existed reports no value for them. The
+    runner must treat that as "inherited behaviour" and launch, not refuse."""
+    ckpt, prep, val_path = _setup(tmp_path, "hybrid")
+    val = json.loads(val_path.read_text())
+    for k in ("attn_scope", "dyn_depth_share", "zero_pad_row", "attach_fea",
+              "encode_dyn_depth"):
+        assert k not in val["arch"], "fixture should model a pre-flag ckpt"
+    code, out = _run(
+        "--ckpt", str(ckpt), "--prepare-manifest", str(prep),
+        "--ckpt-validator-out", str(val_path),
+        "--out", str(tmp_path / "run"), "--gpus", "0", "--dry-run",
+    )
+    assert code == 0, out
+    argv = _argv_of(out)
+    assert "None" not in argv
+    # Pre-flag ckpt = trained with the padding fix OFF. It must be passed as off:
+    # omitting it would fall through to the argparse default, which is now ON.
+    assert "--no-zero_pad_row" in argv and "--zero_pad_row" not in argv
+
+
+def test_continue_pretrain_forwards_non_legacy_encoder_fixes(
+    tmp_path: Path
+) -> None:
+    """The dangerous direction: a ckpt trained with a correction enabled must
+    have it forwarded. These three change no parameter shape, so a dropped flag
+    loads every weight cleanly and then trains a different architecture."""
+    ckpt, prep, val_path = _setup(tmp_path, "hybrid")
+    val = json.loads(val_path.read_text())
+    val["arch"].update({
+        "attn_scope": "graph_node",
+        "dyn_depth_share": "per_head",
+        "zero_pad_row": True,
+    })
+    val_path.write_text(json.dumps(val, indent=2))
+    code, out = _run(
+        "--ckpt", str(ckpt), "--prepare-manifest", str(prep),
+        "--ckpt-validator-out", str(val_path),
+        "--out", str(tmp_path / "run"), "--gpus", "0", "--dry-run",
+    )
+    assert code == 0, out
+    argv = _argv_of(out)
+    assert _flag_value(argv, "--attn_scope") == "graph_node", argv
+    assert _flag_value(argv, "--dyn_depth_share") == "per_head", argv
+    assert "--zero_pad_row" in argv, argv
+    # Still-legacy flags stay omitted.
+    assert "--attach_fea" not in argv, argv
+
+
+# ---------------------------------------------------------------------------
+# cuik-molmaker availability
+# ---------------------------------------------------------------------------
+
+def _load_runner_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("_run_pretrain_local", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_cuik_probe_reports_a_stub_as_unavailable(monkeypatch) -> None:
+    """Older aarch64 images ship an import-satisfying stub that raises from every
+    symbol; it flags itself with __is_stub__."""
+    mod = _load_runner_module()
+    import types
+    stub = types.ModuleType("cuik_molmaker")
+    stub.__is_stub__ = True
+    monkeypatch.setitem(sys.modules, "cuik_molmaker", stub)
+    assert mod._cuik_molmaker_available() is False
+
+    real = types.ModuleType("cuik_molmaker")
+    monkeypatch.setitem(sys.modules, "cuik_molmaker", real)
+    assert mod._cuik_molmaker_available() is True
+
+
+def test_cuik_default_matches_platform_availability(tmp_path: Path) -> None:
+    """defaults_pretrain.json asks for cuik-molmaker. Where it can't run, the
+    default must be downgraded instead of launching a run that dies hours in at
+    the first featurization call."""
+    mod = _load_runner_module()
+    available = mod._cuik_molmaker_available()
+    prep = _make_prepare_manifest(tmp_path)
+    code, out = _run(
+        "--from-scratch", "--pretrain-target-mode", "vocab",
+        "--prepare-manifest", str(prep),
+        "--out", str(tmp_path / "run"), "--gpus", "0", "--dry-run",
+    )
+    assert code == 0, out
+    argv = _argv_of(out)
+    applied = out["manifest"]["args_applied"]["use_cuikmolmaker_featurization"]
+    if available:
+        assert "--use_cuikmolmaker_featurization" in argv, argv
+        assert applied["value"] is True, applied
+    else:
+        assert "--use_cuikmolmaker_featurization" not in argv, argv
+        assert applied["value"] is False, applied
+        assert applied["source"] == "auto-no-cuik-molmaker", applied
+
+
+def test_latent_arch_forwarded_to_argv(tmp_path: Path) -> None:
+    """latent_arch was required from saved_args but never emitted, so a concat
+    ckpt was rebuilt with the gaussian head — different layers, wrong model."""
+    ckpt, prep, val_path = _setup(tmp_path, "hybrid")
+    val = json.loads(val_path.read_text())
+    val["saved_args"]["latent_arch"] = "concat"
+    val_path.write_text(json.dumps(val, indent=2))
+    code, out = _run(
+        "--ckpt", str(ckpt), "--prepare-manifest", str(prep),
+        "--ckpt-validator-out", str(val_path),
+        "--out", str(tmp_path / "run"), "--gpus", "0", "--dry-run",
+    )
+    assert code == 0, out
+    argv = _argv_of(out)
+    assert _flag_value(argv, "--latent_arch") == "concat", argv

@@ -15,8 +15,7 @@ Output layout:
     <out>/out/bond_from_atom.npy
     <out>/out/atom_from_bond.npy
     <out>/out/bond_from_bond.npy
-    <out>/out/canonical_smiles.npy
-    <out>/out/validity.npy
+    <out>/out/metadata.pkl        # canonical_smiles, valid, + run metadata
 
 Blocking-by-default. Embedding extraction is minutes-scale.
 
@@ -97,8 +96,8 @@ def _build_argv(
     # CSV has SMILES at whichever column the input had. Forward the
     # auto-detected smiles_column from prepare_data.json so extract_embeddings
     # doesn't fall back to its default of column 0 (which would index a
-    # non-SMILES column for inputs like openadmet/all.csv where SMILES is at
-    # column 1). Default to 0 if the manifest is from an older prepare_data
+    # non-SMILES column for inputs where SMILES is at column 1). Default to
+    # 0 if the manifest is from an older prepare_data
     # version that didn't record the field.
     argv += ["--smiles_column", str(manifest.get("smiles_column", 0))]
     if "batch_size" in applied:

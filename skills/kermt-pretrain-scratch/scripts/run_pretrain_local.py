@@ -95,7 +95,32 @@ DECODER_FLAGS = (
 ARCH_FLAGS_FROM_CKPT = (
     "hidden_size", "depth", "num_attn_head", "activation", "backbone",
     "embedding_output_type", "self_attention",
+    # Opt-in encoder corrections. These change no parameter shape, so a continue-pretrain
+    # that dropped them would load every weight cleanly and then train a different
+    # architecture. They must come from the ckpt like the rest of the arch block.
+    "attn_scope", "dyn_depth_share",
+    "zero_pad_row", "res_connection", "attach_fea",
+    "encode_dyn_depth",
 )
+
+# Legacy values for checkpoints saved before the encoder-correction flags existed.
+# Mirrors kermt.util.utils.get_legacy_arch_defaults(); kept as a literal so this script
+# stays importable without the kermt package on the path.
+ENCODER_FIX_LEGACY_DEFAULTS = {
+    "attn_scope": "legacy_head",
+    "dyn_depth_share": "per_mpn",
+    "zero_pad_row": False,
+    "res_connection": False,
+    "attach_fea": False,
+    "encode_dyn_depth": False,
+}
+
+# Encoder-correction booleans declared with argparse.BooleanOptionalAction, i.e. with a
+# --no-<name> form. A False value is passed as --no-<name>: their argparse default is not
+# necessarily the legacy value (--zero_pad_row defaults to ON since 2026-09-18), and being
+# explicit keeps res_connection correct too if its default ever moves. The store_true flags
+# (attach_fea, encode_dyn_depth) default to False, so omitting them already means False.
+NEGATABLE_ENCODER_FLAGS = ("zero_pad_row", "res_connection")
 
 # cMIM-decoder + latent-distribution arch fields. For continue-pretrain on a
 # cmim/hybrid ckpt these MUST come from the ckpt's saved_args (so the model
@@ -104,6 +129,12 @@ ARCH_FLAGS_FROM_CKPT = (
 # upgrade-time decoder construction only, and is intentionally ignored
 # during continue-pretrain.
 CMIM_DECODER_FLAGS_FROM_CKPT = (
+    # latent_arch selects between the gaussian and concat latent heads, which are
+    # different layers (kermt/model/models.py:333, :411). It defaults to
+    # 'gaussian' (kermt/util/parsing.py:534), so omitting it here rebuilds a
+    # concat checkpoint as gaussian -- every current 11M_*_concat_* checkpoint
+    # would load into the wrong architecture.
+    "latent_arch",
     "latent_dim",
     "decoder_num_layers",
     "decoder_num_attention_heads",
@@ -143,6 +174,21 @@ def _detect_gpus(override: str | None) -> tuple[int, str]:
     return n, ",".join(str(i) for i in range(n))
 
 
+def _cuik_molmaker_available() -> bool:
+    """True when a usable cuik-molmaker is installed.
+
+    The repo is bind-mounted rather than baked into the image, so this code can
+    run against an arm64 image built before ./Dockerfile installed the real
+    package. Those carry an import-satisfying stub whose every symbol raises
+    NotImplementedError; it advertises itself with `__is_stub__`.
+    """
+    try:
+        import cuik_molmaker
+    except Exception:
+        return False
+    return not getattr(cuik_molmaker, "__is_stub__", False)
+
+
 def _verify_prepare_manifest(manifest: dict[str, Any]) -> None:
     assert_prepare_manifest_basics(manifest, "pretrain")
     out = manifest.get("outputs", {})
@@ -170,6 +216,19 @@ def _apply_defaults(args: argparse.Namespace, defaults: dict[str, Any],
     for f in TRAINING_FLAGS:
         merge_default_into_applied(applied, args, f, training_defaults)
 
+    # defaults_pretrain.json asks for cuik-molmaker featurization, which the host
+    # may not have (see _cuik_molmaker_available). Launching anyway dies at the
+    # first featurization call, hours into a detached run. Downgrade the
+    # *default* to the RDKit path instead; a value the user asked for explicitly
+    # is left alone so it still fails loudly rather than silently changing
+    # featurization under them.
+    cuik = applied.get("use_cuikmolmaker_featurization")
+    if (cuik and cuik["value"] and cuik["source"] != "user"
+            and not _cuik_molmaker_available()):
+        applied["use_cuikmolmaker_featurization"] = {
+            "value": False, "source": "auto-no-cuik-molmaker",
+        }
+
     # Single-GPU fallback: batch_size 32, save_interval 500.
     if world_size <= 1:
         if applied.get("batch_size", {}).get("source") != "user":
@@ -186,8 +245,29 @@ def _apply_defaults(args: argparse.Namespace, defaults: dict[str, Any],
     return applied
 
 
+def _backfill_encoder_fix_defaults(arch: dict[str, Any]) -> dict[str, Any]:
+    """Fill any encoder-correction flag the source didn't carry with its legacy
+    value, in place.
+
+    Two sources legitimately lack them: a checkpoint saved before the flag
+    existed, and defaults_pretrain.json's `arch` block (from-scratch runs).
+    Both mean "inherited behaviour", which is exactly what
+    ENCODER_FIX_LEGACY_DEFAULTS encodes — mirroring
+    kermt.util.utils.get_legacy_arch_defaults() on the model side.
+
+    Only None is backfilled, so a checkpoint that genuinely recorded
+    `zero_pad_row: False` (or `attn_scope: graph_node`) keeps its own value.
+    A from-scratch run that should NOT get the legacy value must say so in
+    defaults_pretrain.json's `arch` block (it sets `zero_pad_row: true`).
+    """
+    for name, legacy in ENCODER_FIX_LEGACY_DEFAULTS.items():
+        if arch.get(name) is None:
+            arch[name] = legacy
+    return arch
+
+
 def _arch_from_validator(validator_out: dict[str, Any]) -> dict[str, Any]:
-    arch = validator_out.get("arch") or {}
+    arch = _backfill_encoder_fix_defaults(dict(validator_out.get("arch") or {}))
     missing = [k for k in ARCH_FLAGS_FROM_CKPT if arch.get(k) is None]
     if missing:
         raise ValueError(
@@ -227,10 +307,11 @@ def _build_argv(
     # overlay loop in run()). For pretrain-from-scratch / add-cmim-pretrain
     # the values come from defaults_pretrain.json's add_cmim_decoder block.
     if model_type in ("cmim", "hybrid"):
-        for f in ("latent_dim", "decoder_num_layers", "decoder_num_attention_heads",
-                  "decoder_ffn_hidden_size", "decoder_dropout",
-                  "decoder_max_seq_len", "decoder_positional_encoding"):
-            if f in applied:
+        for f in ("latent_arch", "latent_dim", "decoder_num_layers",
+                  "decoder_num_attention_heads", "decoder_ffn_hidden_size",
+                  "decoder_dropout", "decoder_max_seq_len",
+                  "decoder_positional_encoding"):
+            if f in applied and applied[f]["value"] is not None:
                 argv += [f"--{f}", str(applied[f]["value"])]
         # Boolean store_true flags: emit the bare flag only when True.
         if applied.get("decoder_gate_self_attn", {}).get("value"):
@@ -249,6 +330,22 @@ def _build_argv(
     ]
     if arch.get("self_attention"):
         argv += ["--self_attention"]
+
+    # Opt-in encoder corrections. Emitted explicitly so a continue-pretrain reproduces the
+    # ckpt's architecture; a ckpt predating them falls back to the legacy value.
+    for name, legacy in ENCODER_FIX_LEGACY_DEFAULTS.items():
+        value = arch.get(name, legacy)
+        if isinstance(legacy, bool):
+            if value:
+                argv += [f"--{name}"]
+            elif name in NEGATABLE_ENCODER_FLAGS:
+                # Emitting nothing would hand the choice to pretrain_ddp.py's argparse
+                # default, which for these flags is NOT the legacy value -- e.g.
+                # --zero_pad_row defaults to ON, so a ckpt trained with it off would
+                # silently continue with it on.
+                argv += [f"--no-{name}"]
+        elif value != legacy:
+            argv += [f"--{name}", str(value)]
 
     # Training schedule
     for name in ("batch_size", "dropout", "epochs", "init_lr", "max_lr", "final_lr",
@@ -469,7 +566,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         arch_defaults = defaults.get("arch") or {}
         if not arch_defaults:
             raise ValueError("defaults_pretrain.json has no `arch` group; cannot pretrain from scratch.")
-        arch = {k: arch_defaults.get(k) for k in ARCH_FLAGS_FROM_CKPT}
+        arch = _backfill_encoder_fix_defaults(
+            {k: arch_defaults.get(k) for k in ARCH_FLAGS_FROM_CKPT}
+        )
         # `latent_dim` lives in the add_cmim_decoder group for from-scratch cmim/hybrid;
         # treat it as part of the arch for argv-building purposes.
         if pretrain_mode in ("cmim", "hybrid"):

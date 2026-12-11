@@ -28,7 +28,7 @@ Mitigation: Review and scan skill before deployment. <br>
 - [Released KERMT Models](references/released-models.md) <br>
 - [KERMT Paper (arXiv:2510.12719)](https://arxiv.org/abs/2510.12719) <br>
 - [GROVER Paper (arXiv:2007.02835)](https://arxiv.org/abs/2007.02835) <br>
-- [NV-KERMT-70M-v2 on Hugging Face](https://huggingface.co/nvidia/NV-KERMT-70M-v2) <br>
+- [NV-KERMT-70M-v2-1 on Hugging Face](https://huggingface.co/nvidia/NV-KERMT-70M-v2-1) <br>
 
 
 ## Skill Output: <br>

@@ -1,3 +1,43 @@
+# Third-party portions originate from GROVER (Tencent AI Lab):
+# https://github.com/tencent-ailab/grover/blob/40b6d97098e4508687912f3c05eca369fc2c6213/task/run_evaluation.py
+# MIT License
+#
+# Copyright (c) 2021 Tencent AI Lab.  All rights reserved.
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#
+# The following notice applies to NVIDIA-authored modifications only.
+# Existing third-party attribution and license notices remain applicable.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use the NVIDIA modifications except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, the NVIDIA
+# modifications are distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
+
 """
 The evaluation function.
 """
@@ -35,21 +75,33 @@ def run_evaluation(args: Namespace, logger: Logger = None) -> List[float]:
 
     # Get data
     debug('Loading data')
-    args.task_names = get_task_names(args.data_path)
+    args.task_names = get_task_names(args.data_path, args.use_compound_names)
     data = get_data(path=args.data_path, args=args, logger=logger)
     args.num_tasks = data.num_tasks()
     args.features_size = data.features_size()
     debug(f'Number of tasks = {args.num_tasks}')
 
-    # Split data
+    # Split data the same way finetuning did (task/train.py), so the test set is the one the
+    # model was scored on. Re-splitting data_path when separate val/test files were used would
+    # score molecules the model was trained on.
     debug(f'Splitting data with seed {args.seed}')
-
-    train_data, val_data, test_data = split_data(data=data,
-                                                 split_type=args.split_type,
-                                                 sizes=[0.8, 0.1, 0.1],
-                                                 seed=args.seed,
-                                                 args=args,
-                                                 logger=logger)
+    if args.separate_test_path:
+        test_data = get_data(path=args.separate_test_path, args=args,
+                             features_path=args.separate_test_features_path, logger=logger)
+    if args.separate_val_path:
+        val_data = get_data(path=args.separate_val_path, args=args,
+                            features_path=args.separate_val_features_path, logger=logger)
+    if args.separate_val_path and args.separate_test_path:
+        train_data = data
+    elif args.separate_val_path:
+        train_data, _, test_data = split_data(data=data, split_type=args.split_type,
+                                              sizes=(0.8, 0.2, 0.0), seed=args.seed, args=args, logger=logger)
+    elif args.separate_test_path:
+        train_data, val_data, _ = split_data(data=data, split_type=args.split_type,
+                                             sizes=(0.8, 0.2, 0.0), seed=args.seed, args=args, logger=logger)
+    else:
+        train_data, val_data, test_data = split_data(data=data, split_type=args.split_type,
+                                                     sizes=args.split_sizes, seed=args.seed, args=args, logger=logger)
 
     if args.dataset_type == 'classification':
         class_sizes = get_class_sizes(data)

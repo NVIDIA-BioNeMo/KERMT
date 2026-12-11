@@ -1,3 +1,42 @@
+# Third-party portions originate from GROVER (Tencent AI Lab).
+# MIT License
+#
+# Copyright (c) 2021 Tencent AI Lab.  All rights reserved.
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#
+# The following notice applies to NVIDIA-authored modifications only.
+# Existing third-party attribution and license notices remain applicable.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use the NVIDIA modifications except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, the NVIDIA
+# modifications are distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
+
 """
 The dataset used in training KERMT.
 
@@ -26,11 +65,6 @@ from kermt.data.task_labels import atom_to_vocab, bond_to_vocab
 from kermt.util.features import get_feature_range
 
 import cuik_molmaker
-from kermt.util._cuik_compat import (
-    atom_onehot_feature_names_to_tensor,
-    atom_float_feature_names_to_tensor,
-    bond_feature_names_to_tensor,
-)
 
 
 # ============================================================================
@@ -62,13 +96,10 @@ def setup_cuik_molmaker_features(args):
     ]
     bond_props = ["is-null", "bond-type-onehot", "conjugated", "in-ring", "stereo"]
     
-    # Form feature arrays via the version-agnostic compat shim
-    # (kermt:latest container ships the post-0.2 `_to_tensor` rename;
-    # admet_dev_py311 host conda env still ships 0.2 with `_to_array`).
     cmm_feature_tensors = {
-        "atom_onehot": atom_onehot_feature_names_to_tensor(atom_onehot_props),
-        "atom_float": atom_float_feature_names_to_tensor(atom_float_props),
-        "bond": bond_feature_names_to_tensor(bond_props),
+        "atom_onehot": cuik_molmaker.atom_onehot_feature_names_to_array(atom_onehot_props),
+        "atom_float": cuik_molmaker.atom_float_feature_names_to_array(atom_float_props),
+        "bond": cuik_molmaker.bond_feature_names_to_array(bond_props),
     }
     
     # Get feature ranges
@@ -77,22 +108,25 @@ def setup_cuik_molmaker_features(args):
     return cmm_feature_tensors, cmm_feature_range
 
 
-def atom_random_mask(smiles_batch, atom_vocab, percent=0.15):
+def atom_random_mask(smiles_batch, atom_vocab, percent=0.15, mols=None):
     """
     Perform random mask operation on atoms for vocabulary prediction.
     Shared by vocab-based collators.
-    
+
     Args:
         smiles_batch: List of SMILES strings
         atom_vocab: MolVocab instance for atom vocabulary
         percent: Fraction of atoms to mask (default 0.15)
-        
+        mols: Optional list of already-parsed RDKit Mols, aligned with smiles_batch --
+            skips re-parsing a SMILES the caller (e.g. MolGraph, via mol2graph) already
+            parsed this batch.
+
     Returns:
         List of atom vocabulary labels (0 = not masked)
     """
     vocab_label = [0]  # Zero padding at start
-    for smi in smiles_batch:
-        mol = Chem.MolFromSmiles(smi)
+    for i, smi in enumerate(smiles_batch):
+        mol = mols[i] if mols is not None else Chem.MolFromSmiles(smi)
         mlabel = [0] * mol.GetNumAtoms()
         n_mask = math.ceil(mol.GetNumAtoms() * percent)
         perm = np.random.permutation(mol.GetNumAtoms())[:n_mask]
@@ -103,7 +137,7 @@ def atom_random_mask(smiles_batch, atom_vocab, percent=0.15):
     return vocab_label
 
 
-def bond_random_mask(smiles_batch, bond_vocab, percent=0.15, rdkit_bond_idx=None):
+def bond_random_mask(smiles_batch, bond_vocab, percent=0.15, rdkit_bond_idx=None, mols=None):
     """
     Perform random mask operation on bonds for vocabulary prediction.
     Shared by vocab-based collators.
@@ -131,6 +165,9 @@ def bond_random_mask(smiles_batch, bond_vocab, percent=0.15, rdkit_bond_idx=None
             global RDKit bond index, two entries per surviving bond. When None the labels
             are returned in the legacy sequential order, which is only correct if no bond
             was dropped.
+        mols: Optional list of already-parsed RDKit Mols, aligned with smiles_batch --
+            skips re-parsing a SMILES the caller (e.g. MolGraph, via mol2graph) already
+            parsed this batch.
 
     Returns:
         List of bond vocabulary labels (0 = not masked), with a leading padding element.
@@ -140,8 +177,8 @@ def bond_random_mask(smiles_batch, bond_vocab, percent=0.15, rdkit_bond_idx=None
     label_by_rdkit_idx = []   # global RDKit bond index -> label
     sequential_label = []     # legacy order: one label per bond as visited
 
-    for smi in smiles_batch:
-        mol = Chem.MolFromSmiles(smi)
+    for i, smi in enumerate(smiles_batch):
+        mol = mols[i] if mols is not None else Chem.MolFromSmiles(smi)
         nm_atoms = mol.GetNumAtoms()
         nm_bonds = mol.GetNumBonds()
         mlabel = [0] * nm_bonds
@@ -269,18 +306,19 @@ def create_causal_mask(seq_len, positional_encoding='rope', device='cpu'):
     return mask
 
 
-def _build_graph_input(smiles_batch, shared_dict, args, cmm_feature_tensors=None, cmm_feature_range=None):
+def _build_graph_input(smiles_batch, shared_dict, args, cmm_feature_tensors=None, cmm_feature_range=None, mols=None):
     """
     Build graph input from SMILES batch.
     Shared by all collators.
-    
+
     Args:
         smiles_batch: List of SMILES strings
         shared_dict: Shared dictionary for mol2graph caching
         args: Training arguments
         cmm_feature_tensors: Cuik-molmaker feature tensors (optional)
         cmm_feature_range: Cuik-molmaker feature range (optional)
-        
+        mols: Optional list of already-parsed RDKit Mols, aligned with smiles_batch
+
     Returns:
         (BatchMolGraph components, rdkit_bond_idx). The second element maps each packed
         directed-bond row to its global RDKit bond index and is what lets the vocab task
@@ -289,31 +327,33 @@ def _build_graph_input(smiles_batch, shared_dict, args, cmm_feature_tensors=None
     if args.use_cuikmolmaker_featurization and cmm_feature_tensors is not None:
         batch = mol2graph(smiles_batch, shared_dict, args,
                           cmm_feature_range=cmm_feature_range,
-                          cmm_tensors=cmm_feature_tensors)
+                          cmm_tensors=cmm_feature_tensors, mols=mols)
     else:
-        batch = mol2graph(smiles_batch, shared_dict, args)
+        batch = mol2graph(smiles_batch, shared_dict, args, mols=mols)
     return batch.get_components(), batch.rdkit_bond_idx
 
 
 def _generate_vocab_targets(smiles_batch, atom_vocab, bond_vocab, features_list=None, batch=None,
-                            rdkit_bond_idx=None):
+                            rdkit_bond_idx=None, mols=None):
     """
     Generate vocabulary prediction targets.
     Shared by vocab-based collators.
-    
+
     Args:
         smiles_batch: List of SMILES strings
         atom_vocab: MolVocab for atom vocabulary
         bond_vocab: MolVocab for bond vocabulary
         features_list: Pre-computed features (for mmap mode), or None
         batch: List of MoleculeDatapoint (for standard mode), or None
-        
+        mols: Optional list of already-parsed RDKit Mols, aligned with smiles_batch --
+            avoids re-parsing SMILES that MolGraph (via mol2graph) already parsed this batch.
+
     Returns:
         dict with av_task, bv_task, fg_task tensors
     """
-    atom_vocab_label = torch.Tensor(atom_random_mask(smiles_batch, atom_vocab)).long()
+    atom_vocab_label = torch.Tensor(atom_random_mask(smiles_batch, atom_vocab, mols=mols)).long()
     bond_vocab_label = torch.Tensor(
-        bond_random_mask(smiles_batch, bond_vocab, rdkit_bond_idx=rdkit_bond_idx)).long()
+        bond_random_mask(smiles_batch, bond_vocab, rdkit_bond_idx=rdkit_bond_idx, mols=mols)).long()
     
     if features_list is not None:
         # Memory-mapped mode: features are pre-computed numpy arrays
@@ -327,6 +367,7 @@ def _generate_vocab_targets(smiles_batch, atom_vocab, bond_vocab, features_list=
         "bv_task": bond_vocab_label,
         "fg_task": fgroup_label
     }
+
 
 
 def _pad_pretokenized_sequences(tokens_list, pad_index):
@@ -397,7 +438,7 @@ def get_data(data_path, logger=None, load_features=True, max_cached_files=100):
     for i in range(n_files):
         smiles_path_i = os.path.join(smiles_path, str(i) + ".csv")
         feature_path_i = os.path.join(feature_path, str(i) + ".npz")
-        n_samples_i = sample_per_file if i != (n_files - 1) else n_samples % sample_per_file
+        n_samples_i = sample_per_file if i != (n_files - 1) else n_samples - sample_per_file * (n_files - 1)
         datapoints.append(BatchDatapoint(smiles_path_i, feature_path_i, n_samples_i, load_features))
     return BatchMolDataset(datapoints, max_cached_files=max_cached_files), sample_per_file
 
@@ -583,12 +624,19 @@ class KermtCollator(object):
     def __call__(self, batch_idx):
         batch, idx = zip(*batch_idx)
         smiles_batch = [d.smiles for d in batch]
-        
+
+        # Parsed once and shared: mol2graph (via MolGraph, on a shared_dict cache miss)
+        # and both vocab-mask helpers below each independently re-parsed every SMILES with
+        # RDKit before this change -- up to 3x redundant Chem.MolFromSmiles() calls per
+        # molecule per batch for no different result (parsing the same string twice is
+        # deterministic).
+        mols = [Chem.MolFromSmiles(s) for s in smiles_batch]
+
         batchgraph, rdkit_bond_idx = _build_graph_input(smiles_batch, self.shared_dict, self.args,
-                                                        self.cmm_feature_tensors, self.cmm_feature_range)
+                                        self.cmm_feature_tensors, self.cmm_feature_range, mols=mols)
         targets = _generate_vocab_targets(smiles_batch, self.atom_vocab, self.bond_vocab, batch=batch,
-                                          rdkit_bond_idx=rdkit_bond_idx)
-        
+                                          rdkit_bond_idx=rdkit_bond_idx, mols=mols)
+
         return {
             "graph_input": batchgraph,
             "targets": targets,
@@ -669,7 +717,7 @@ class KermtHybridCollator(object):
         # Vocab targets
         targets = _generate_vocab_targets(smiles_batch, self.atom_vocab, self.bond_vocab, batch=batch,
                                           rdkit_bond_idx=rdkit_bond_idx)
-        
+
         # Decoder sequences
         tokens, lengths, padding_mask = tokenize_and_pad_smiles(
             smiles_batch, self.smiles_vocab, self.args.decoder_max_seq_len
@@ -738,7 +786,7 @@ def get_pretokenized_data(data_path, tokens_dir, logger=None, max_smiles_cache_f
     for i in range(n_files):
         tokens_path_i = os.path.join(tokens_dir, str(i) + ".npy")
         smiles_path_i = os.path.join(smiles_path, str(i) + ".csv")
-        n_samples_i = sample_per_file if i != (n_files - 1) else n_samples % sample_per_file
+        n_samples_i = sample_per_file if i != (n_files - 1) else n_samples - sample_per_file * (n_files - 1)
         if n_samples_i == 0:
             n_samples_i = sample_per_file
         datapoints.append(PreTokenizedBatchDatapoint(tokens_path_i, smiles_path_i, n_samples_i))
@@ -959,7 +1007,7 @@ def get_pretokenized_data_with_features(
         tokens_path_i = os.path.join(tokens_dir, str(i) + ".npy")
         features_path_i = os.path.join(features_mmap_dir, str(i) + ".npy")
         smiles_path_i = os.path.join(smiles_path, str(i) + ".csv")
-        n_samples_i = sample_per_file if i != (n_files - 1) else n_samples % sample_per_file
+        n_samples_i = sample_per_file if i != (n_files - 1) else n_samples - sample_per_file * (n_files - 1)
         if n_samples_i == 0:
             n_samples_i = sample_per_file
         
@@ -1122,7 +1170,7 @@ class KermtHybridPreTokenizedCollator(object):
         targets = _generate_vocab_targets(smiles_batch, self.atom_vocab, self.bond_vocab,
                                           features_list=features_list,
                                           rdkit_bond_idx=rdkit_bond_idx)
-        
+
         # Pad and prepare decoder sequences
         tokens_tensor, padding_mask = _pad_pretokenized_sequences(
             tokens_list, self.smiles_vocab.pad_index
@@ -1172,7 +1220,7 @@ class KermtVocabPreTokenizedCollator(object):
         targets = _generate_vocab_targets(smiles_batch, self.atom_vocab, self.bond_vocab,
                                           features_list=features_list,
                                           rdkit_bond_idx=rdkit_bond_idx)
-        
+
         return {
             "graph_input": batchgraph,
             "targets": targets,
@@ -1233,7 +1281,7 @@ def get_features_only_data(
     for i in range(n_files):
         features_path_i = os.path.join(features_mmap_dir, str(i) + ".npy")
         smiles_path_i = os.path.join(smiles_path, str(i) + ".csv")
-        n_samples_i = sample_per_file if i != (n_files - 1) else n_samples % sample_per_file
+        n_samples_i = sample_per_file if i != (n_files - 1) else n_samples - sample_per_file * (n_files - 1)
         if n_samples_i == 0:
             n_samples_i = sample_per_file
         
@@ -1379,7 +1427,7 @@ class KermtVocabFeaturesOnlyCollator(object):
         targets = _generate_vocab_targets(smiles_batch, self.atom_vocab, self.bond_vocab,
                                           features_list=features_list,
                                           rdkit_bond_idx=rdkit_bond_idx)
-        
+
         return {
             "graph_input": batchgraph,
             "targets": targets,

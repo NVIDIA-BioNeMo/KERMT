@@ -1,18 +1,3 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-# http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 # MIT License
 
 # Copyright (c) 2021 Tencent AI Lab.  All rights reserved.
@@ -34,6 +19,22 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
+
+# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#
+# The following notice applies to NVIDIA-authored modifications only.
+# Existing third-party attribution and license notices remain applicable.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use the NVIDIA modifications except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, the NVIDIA
+# modifications are distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
 """
 The general utility functions.
 """
@@ -85,6 +86,59 @@ def setup_determinism(seed: int) -> None:
     torch.use_deterministic_algorithms(mode=True)
 
 
+def setup_tf32(args: Namespace) -> None:
+    """Sets TF32 matmul once per process, tied to --tf32 (default True).
+
+    TF32 is a process-wide, global torch.backends setting, not reset afterward. Call this
+    once at the very start of every process that will run GPU compute -- main.py and
+    main_hpo.py's single-process entry points, and separately inside each DDP worker spawned
+    by mp.spawn, since CUDA backend settings are process-local and don't propagate across
+    spawn. Without this, an entry point that never calls it (e.g. predict/fingerprint, or a
+    DDP worker) silently falls back to PyTorch's own default (off), diverging from whatever
+    --tf32 said elsewhere in the same run.
+    """
+    tf32 = getattr(args, 'tf32', True)
+    torch.backends.cuda.matmul.allow_tf32 = tf32
+    torch.backends.cudnn.allow_tf32 = tf32
+
+
+# Model-related arguments that --keep_cli_args may hold back from the checkpoint override.
+#
+# The real constraint is not "shape-invariant" but "changes no tensor that is RESTORED FROM THE
+# CHECKPOINT". Most entries here are run-time scalars and satisfy it trivially. self_attention
+# and attn_hidden do not: they change the readout and, through first_linear_dim, the FFN's first
+# Linear (hidden_size * attn_out + features_size instead of hidden_size + features_size). They
+# are still admissible because the readout and the FFN are built fresh at finetune time and are
+# in the HEAD parameter group -- a pretrain checkpoint carries no readout.* or ffn.* keys, so
+# nothing it restores changes size.
+#
+# CAVEAT for those two: finetuning from a FINETUNE-produced checkpoint is different. That
+# checkpoint does carry readout/ffn keys, and load_checkpoint skips parameters of mismatched
+# size rather than raising, so flipping self_attention on a resume would silently randomise the
+# head instead of restoring it.
+#
+# Still refused: hidden_size, depth, ffn_hidden_size and the rest of the encoder geometry.
+# Those would build a model the checkpoint's state dict cannot load into, surfacing as a wall of
+# "skipping parameter" warnings and a silently randomised encoder.
+# Parameter-name prefixes that belong to the finetune HEAD rather than the pretrained encoder.
+# Used to decide which unrestored tensors are a bug rather than the expected "the head is new".
+HEAD_KEY_PREFIXES = ('mol_atom_from_atom_ffn', 'mol_atom_from_bond_ffn', 'readout.')
+
+# A NARROWER set, used only to answer "is this a finetune checkpoint or a pretrained backbone?".
+# 'readout.' must NOT appear here. The shipped CMIM backbone is a KermtHybridTask whose
+# KERMTLatentDistribution builds its own Readout, so it carries
+# `latent_dist.readout.cached_zero_vector` -- and load_checkpoint strips the `latent_dist.` prefix
+# a few lines below, turning it into exactly `readout.cached_zero_vector`. Arming on that would
+# classify every pretrained backbone as a finetune checkpoint and refuse the first stage of every
+# absolute run. Only KermtFinetuneTask creates mol_atom_from_*_ffn, so those two are unambiguous.
+FINETUNE_HEAD_MARKERS = ('mol_atom_from_atom_ffn', 'mol_atom_from_bond_ffn')
+
+KEEP_CLI_ALLOWED = frozenset({
+    'dropout', 'ffn_dropout', 'weight_decay', 'bond_drop_rate', 'dist_coff', 'select_by_loss',
+    'skip_epoch', 'aug_rate', 'self_attention', 'attn_hidden',
+})
+
+
 def get_model_args():
     """
     Get model structure related parameters.
@@ -99,12 +153,83 @@ def get_model_args():
     # Changes: removed 'fine_tune_coff' from the list.
     return ['model_type', 'ensemble_size', 'input_layer', 'hidden_size', 'bias', 'depth',
             'dropout', 'activation', 'undirected', 'ffn_hidden_size', 'ffn_num_layers',
+            'ffn_dropout',
             'atom_message', 'weight_decay', 'select_by_loss', 'skip_epoch', 'backbone',
             'embedding_output_type', 'self_attention', 'attn_hidden', 'dense',
             'bond_drop_rate', 'distinct_init', 'aug_rate', 'nencoders',
             'dist_coff', 'no_attach_fea', 'coord', "num_attn_head", "num_mt_block",
             'num_tasks',  # Required for prediction on blinded data (no target columns)
+            'finetune_readout_keys',  # Required to rebuild the matching FFN structure at eval/inference
+            # Required to rebuild the GROUPED FFN head. These three fix the head's shape: with
+            # ffn_num_task_specific_layers > 0 the shared trunk emits
+            # ffn_task_specific_hidden_size instead of num_tasks, and task_groups fixes how many
+            # per-group modules exist and how wide each one's output is. Any caller whose parser
+            # DEFINES them -- `finetune --checkpoint_path <finetune ckpt>` (i.e. LP-FT stage 2)
+            # and `eval` -- otherwise rebuilds a ts=0 head from the argparse defaults; the
+            # checkpoint's head tensors are then reported missing/mismatched and SKIPPED rather
+            # than raising, and the run trains or scores a randomly initialised head while
+            # emitting entirely plausible numbers. (`predict` was already safe: its subparser
+            # does not define them, so they were copied verbatim off the checkpoint.)
+            #
+            # Consequence, deliberate: these are now silent no-ops on a finetune-from-finetune.
+            # "Probe ungrouped, then finetune grouped" is not expressible -- the probe is the arm
+            # that must carry the flags. They must NOT go in KEEP_CLI_ALLOWED, whose contract is
+            # "changes no tensor restored from the checkpoint"; these change several.
+            'task_groups', 'ffn_num_task_specific_layers', 'ffn_task_specific_hidden_size',
+            # Opt-in encoder corrections (see add_encoder_fix_args in parsing.py). These
+            # change no parameter shape, so a checkpoint trained with one setting would
+            # load cleanly under another and silently compute different maths. They must
+            # be forced from the checkpoint, and back-filled when it predates them --
+            # see get_legacy_arch_defaults() below.
+            *get_legacy_arch_defaults(),
             ]
+
+
+def get_legacy_arch_defaults():
+    """
+    Architecture flags that did not exist before the encoder-correction work, mapped to
+    the behaviour every checkpoint saved before them was trained with.
+
+    ``get_model_args()`` only copies keys the checkpoint *has*, so a checkpoint predating
+    a flag would otherwise fall through to the current CLI/argparse default. When that
+    default differs from the legacy behaviour the checkpoint loads 100% of its weights
+    with zero warnings and then computes something else. Applying this map before the
+    whitelist copy is what makes old checkpoints keep reproducing their trained
+    behaviour.
+
+    This map is load-bearing: ``zero_pad_row`` defaults to True in argparse as of v2.1,
+    but every checkpoint saved before the flag existed (including the released v2.0
+    checkpoint) was trained with it off. Without the back-fill such a checkpoint would
+    silently load with the padding row re-zeroed. The other entries currently equal
+    their argparse defaults; keep this map in sync if any of those defaults is flipped.
+
+    :return: a dict of parameter name -> value used before the flag existed.
+    """
+    return {
+        'attn_scope': 'legacy_head',
+        'dyn_depth_share': 'per_mpn',
+        'zero_pad_row': False,
+        'res_connection': False,
+        'attach_fea': False,
+        'encode_dyn_depth': False,
+    }
+
+
+def apply_legacy_arch_defaults(current_args, checkpoint_args, debug=None):
+    """
+    Back-fill the encoder-correction flags for a checkpoint saved before they existed.
+
+    :param current_args: the Namespace the model will be built from; mutated in place.
+    :param checkpoint_args: the Namespace stored in the checkpoint.
+    :param debug: optional logging callable.
+    """
+    checkpoint_keys = vars(checkpoint_args)
+    for key, legacy_value in get_legacy_arch_defaults().items():
+        if key not in checkpoint_keys:
+            if debug is not None and getattr(current_args, key, legacy_value) != legacy_value:
+                debug(f'Checkpoint predates "{key}"; forcing the legacy value {legacy_value!r} '
+                      f'(was {getattr(current_args, key)!r}) so it reproduces its trained behaviour.')
+            setattr(current_args, key, legacy_value)
 
 
 def get_finetune_predict_consistency_args():
@@ -142,10 +267,9 @@ def load_features(path: str) -> np.ndarray:
 
     if extension == '.npz':
         features = np.load(path)['features']
+        return features
     else:
         raise ValueError(f'Features path extension {extension} not supported.')
-
-    return features
 
 
 class tqdm(core_tqdm):
@@ -163,6 +287,7 @@ def get_task_names(path: str, use_compound_names: bool = False) -> List[str]:
     :return: A list of task names.
     """
     index = 2 if use_compound_names else 1
+
     task_names = get_header(path)[index:]
 
     return task_names
@@ -221,6 +346,7 @@ def get_data(path: str,
              features_path: List[str] = None,
              max_data_size: int = None,
              use_compound_names: bool = None,
+             bounds_path: str = None,
              logger: Logger = None) -> MoleculeDataset:
     """
     Gets smiles string and target values (and optionally compound names if provided) from a CSV file.
@@ -260,6 +386,17 @@ def get_data(path: str,
         if args is not None:
             args.features_dim = 0
 
+    # Credible-interval bounds, row-aligned to the CSV exactly as features are. Two arrays,
+    # lower and upper, each num_data x num_tasks. Evaluation-only: they never reach the loss.
+    bounds_data = None
+    bounds_path = bounds_path if bounds_path is not None else getattr(args, 'bounds_path', None)
+    bounds_task_names = None
+    if bounds_path is not None:
+        with np.load(bounds_path, allow_pickle=True) as z:
+            bounds_data = np.stack([z['lower'], z['upper']], axis=-1)   # (n, n_tasks, 2)
+            if 'tasks' in z:
+                bounds_task_names = [str(t) for t in z['tasks']]
+
     skip_smiles = set()
 
     # Load data
@@ -278,6 +415,7 @@ def get_data(path: str,
 
             if len(lines) >= max_data_size:
                 break
+
         data = MoleculeDataset([
             MoleculeDatapoint(
                 line=line,
@@ -286,6 +424,45 @@ def get_data(path: str,
                 use_compound_names=use_compound_names
             ) for i, line in tqdm(enumerate(lines), total=len(lines), disable=True)
         ])
+
+    # Attach bounds BEFORE filtering, so an invalid SMILES drops its bounds with it and the
+    # arrays stay aligned to the surviving datapoints.
+    if bounds_data is not None:
+        if len(bounds_data) != len(data):
+            raise ValueError(
+                f'bounds file has {len(bounds_data)} rows but the data has {len(data)}; '
+                'the bounds .npz must be row-aligned to the CSV, like the features .npz'
+            )
+        # Preferred check: by NAME. The task axis is consumed POSITIONALLY downstream, and the
+        # count check below cannot tell two tables with the same task names in a different ORDER
+        # apart. Files written before the `tasks` key
+        # existed fall through to the count check with a warning.
+        if bounds_task_names is not None:
+            csv_tasks = list(get_task_names(path, use_compound_names))
+            if bounds_task_names != csv_tasks:
+                raise ValueError(
+                    f'bounds file task order does not match the data.\n'
+                    f'  bounds: {bounds_task_names}\n'
+                    f'  data  : {csv_tasks}\n'
+                    f'Bounds columns are matched by position, so this would score each task '
+                    f'against another task\'s interval and return a finite, entirely plausible '
+                    f'number. Rebuild the side-car with the table.')
+        else:
+            debug('bounds file carries no `tasks` key; falling back to a COUNT check only. '
+                  'It cannot detect a file built for the same tasks in a different order.')
+
+        n_bound_tasks = np.asarray(bounds_data[0]).shape[0]
+        if n_bound_tasks != data.num_tasks():
+            # Row count alone is not enough. The task axis is consumed POSITIONALLY by
+            # evaluate_predictions (bounds[j][i]), so a bounds file built for a different task
+            # list would score each task against another task's interval and return a finite,
+            # entirely plausible number.
+            raise ValueError(
+                f'bounds file covers {n_bound_tasks} task(s) but the data has '
+                f'{data.num_tasks()}; bounds columns are matched by position, not by name'
+            )
+        for i, d in enumerate(data.data):
+            d.set_bounds(bounds_data[i])
 
     # Filter out invalid SMILES
     if skip_invalid_smiles:
@@ -645,20 +822,18 @@ def load_args(path: str) -> Namespace:
 
 
 
-def get_ffn_layer_names(model: KermtFinetuneTask):
+def get_head_param_names(model: nn.Module):
+    """Names of the parameters trained at FULL lr: everything outside the pretrained backbone.
+
+    These are the tensors added for finetuning rather than restored from the pretrained
+    checkpoint -- the two FFN trunks and the readout attention when self_attention is on. Not all
+    of them are FFN layers and not all are whole layers, so the group is defined by what it is
+    trained at, not by what it is made of. KermtFinetuneTask holds the backbone at self.kermt, so
+    '"kermt" not in name' identifies the head.
+
+    :param model: KermtFinetuneTask.
+    :return: List of parameter names belonging to the finetuning head.
     """
-    Get parameter tensor ids for task-specific layers in KermtFinetuneTask.
-    
-    Task-specific layers are those added for finetuning (not from pretrained checkpoint):
-    - FFN layers: mol_atom_from_atom_ffn, mol_atom_from_bond_ffn
-    - Readout attention layers: readout.attn (when using self_attention)
-    
-    These should be trained with full learning rate during finetuning.
-    
-    :param model: The KermtFinetuneTask model
-    :return: List of parameter tensor memory ids for task-specific layers
-    """
-    # Readout and atom/bond ffn layers are returned
     return [name for name, _ in model.named_parameters() if "kermt" not in name]
 
 
@@ -671,15 +846,25 @@ def build_optimizer(model: nn.Module, args: Namespace):
     :return: An initialized Optimizer.
     """
 
-    # Only adjust the learning rate for the KermtFinetuneTask.
-    if type(model) == KermtFinetuneTask:
-        ffn_param_names = get_ffn_layer_names(model)
+    # Two param groups (encoder at init_lr * fine_tune_coff, head at init_lr) for finetuning.
+    if isinstance(model, KermtFinetuneTask):
+        ffn_param_names = get_head_param_names(model)
     else:
         # if not, init adam optimizer normally.
         return torch.optim.Adam(model.parameters(), lr=args.init_lr, weight_decay=args.weight_decay)
     base_params = [param for k, param in model.named_parameters() if k not in ffn_param_names]
     ffn_params = [param for k, param in model.named_parameters() if k in ffn_param_names]
+    # Parameter counts as well as tensor counts: an empty or wrongly-sized head group is the
+    # failure mode this dispatch has already had once, and it is silent unless it is printed.
     print(f"Number of base params: {len(base_params)}, number of ffn params: {len(ffn_params)}")
+    print(f"Encoder tensors {len(base_params)} ({sum(p.numel() for p in base_params):,} params), "
+          f"head tensors {len(ffn_params)} ({sum(p.numel() for p in ffn_params):,} params), "
+          f"fine_tune_coff {args.fine_tune_coff}")
+    if not ffn_params:
+        raise ValueError(
+            "build_optimizer: the head parameter group is EMPTY, so fine_tune_coff would scale "
+            "the whole model. get_head_param_names does not recognise "
+            f"{type(model).__name__}.")
     if math.isclose(args.fine_tune_coff, 0.0, abs_tol=1e-6):
         print("Freezing parameters of encoder")
         for param in base_params:
@@ -687,10 +872,14 @@ def build_optimizer(model: nn.Module, args: Namespace):
     else:
         print("Not freezing parameters of encoder")
 
+    # fused=True (default, --no-fused_adam to disable): the whole Adam update as one CUDA
+    # kernel, avoiding per-parameter .item() host syncs the default foreach path makes for
+    # bias-correction bookkeeping. getattr default True matches the flag's own default, for
+    # any caller (e.g. test fixtures) that builds a bare Namespace without the attribute.
     optimizer = torch.optim.Adam([
         {'params': base_params, 'lr': args.init_lr * args.fine_tune_coff},
         {'params': ffn_params, 'lr': args.init_lr}
-    ], lr=args.init_lr, weight_decay=args.weight_decay)
+    ], lr=args.init_lr, weight_decay=args.weight_decay, fused=getattr(args, 'fused_adam', True))
 
     return optimizer
 
@@ -710,11 +899,39 @@ def build_lr_scheduler(optimizer, args: Namespace, total_epochs: List[int] = Non
     :return: An initialized learning rate scheduler.
     """
 
-    # Learning rate scheduler
-    # When fine_tune_coff == 0, encoder is frozen and not in optimizer,
-    # so we only have task params (1 group) with full LR (fine_tune_coff=1.0)
-    # When fine_tune_coff > 0, we have 2 groups: encoder (index 0) and task (index 1)
+    # Learning rate scheduler.
+    # Both param groups are ALWAYS constructed by build_optimizer: at fine_tune_coff == 0 the
+    # encoder group is still present, its parameters merely have requires_grad False. The
+    # coefficient is reset to 1.0 in that case only so NoamLR does not multiply a frozen group's
+    # (unused) learning rate by zero. Group 0 is the encoder, group 1 the head, matching
+    # NoamLR's fine_tune_param_idx default of 0.
     scheduler_fine_tune_coff = 1.0 if args.fine_tune_coff == 0 else args.fine_tune_coff
+
+    if getattr(args, 'lr_schedule', 'noam') == 'plateau':
+        # Flat --max_lr until the validation metric stalls, then multiplicative drops. Stepped
+        # once per EPOCH with the val score, not per batch -- task/train.py does that, and its
+        # per-batch call is guarded by isinstance(scheduler, NoamLR) so it does not fire here.
+        #
+        # The starting rate has to be written into the optimiser explicitly: NoamLR normally
+        # overwrites param_groups[i]['lr'] on every step, so build_optimizer's init_lr is only
+        # ever a placeholder. Group 0 is the pretrained encoder and keeps the fine_tune_coff
+        # scaling that NoamLR would otherwise have applied through lr_coff.
+        for _i, _group in enumerate(optimizer.param_groups):
+            _group['lr'] = args.max_lr * (scheduler_fine_tune_coff if _i == 0 else 1.0)
+        return torch.optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer,
+            mode='min' if args.minimize_score else 'max',
+            factor=getattr(args, 'plateau_factor', 0.1),
+            patience=getattr(args, 'plateau_patience', 10),
+            min_lr=getattr(args, 'plateau_min_lr', 1e-7),
+        )
+
+    # NoamLR ramps linearly from init_lr to max_lr, so equal values make linear_increment exactly
+    # zero and the "warmup" is a flat segment; warn rather than let it go unnoticed.
+    if args.warmup_epochs > 0 and args.init_lr >= args.max_lr:
+        print(f"WARNING: warmup_epochs={args.warmup_epochs} but init_lr={args.init_lr} >= "
+              f"max_lr={args.max_lr}, so the warmup is FLAT and has no effect. Set init_lr "
+              f"below max_lr for a real ramp.")
 
     return NoamLR(
         optimizer=optimizer,
@@ -803,12 +1020,45 @@ def load_checkpoint(path: str,
 
     model_ralated_args = get_model_args()
 
+    # Keys the caller has explicitly asked to keep from the command line. Without this every
+    # entry in get_model_args() is taken from the checkpoint, so --dropout and --weight_decay are
+    # silently inert on any finetune-from-pretrained run.
+    keep = set(getattr(current_args, 'keep_cli_args', None) or []) if current_args is not None else set()
+    refused = keep - KEEP_CLI_ALLOWED
+    if refused:
+        raise ValueError(
+            f"--keep_cli_args may only name shape-invariant parameters; refused: {sorted(refused)}. "
+            f"Allowed: {sorted(KEEP_CLI_ALLOWED)}"
+        )
+
     if current_args is not None:
+        # Back-fill first: get_model_args() only copies keys the checkpoint has, so a
+        # checkpoint predating an encoder-correction flag would otherwise keep the CLI
+        # value and silently compute different maths from what it was trained with.
+        apply_legacy_arch_defaults(current_args, args, debug=debug)
         for key, value in vars(args).items():
-            if key in model_ralated_args:
+            if key in model_ralated_args and key not in keep:
                 setattr(current_args, key, value)
+        for key in sorted(keep):
+            if key in model_ralated_args:
+                debug(f"keep_cli_args: {key}={getattr(current_args, key)!r} kept from the command "
+                      f"line (checkpoint had {vars(args).get(key)!r})")
     else:
         current_args = args
+        apply_legacy_arch_defaults(current_args, args, debug=debug)
+
+    # A checkpoint pretrained with --center_embeddings carries a learnable per-readout
+    # output bias under "kermt.output_bias.*". Detect it from the weights rather than the
+    # saved args, the same way task/extract_embeddings.py does, so it also works for a
+    # checkpoint whose args were rewritten along the way. Without this the parameters have
+    # nowhere to load, are silently skipped by the loop below, and finetuning trains on
+    # uncentered embeddings -- which is not what the checkpoint was pretrained to produce.
+    has_output_bias = any(k.startswith("kermt.output_bias.") for k in loaded_state_dict)
+    if has_output_bias and not getattr(current_args, 'center_embeddings', False):
+        debug('Detected a learnable output bias (center_embeddings) in the checkpoint; '
+              'building the model with it so embeddings are centered consistently with '
+              'pretraining.')
+    current_args.center_embeddings = has_output_bias
 
     # args.cuda = cuda if cuda is not None else args.cuda
 
@@ -834,6 +1084,35 @@ def load_checkpoint(path: str,
         else:
             debug(f'Loading pretrained parameter "{param_name}".')
             pretrained_state_dict[new_param_name] = loaded_state_dict[param_name]
+    # Every mismatch above is skipped at debug level, so a checkpoint whose parameter names do not
+    # fit the model at all would otherwise come back as a fully random model with no error.
+    if model_state_dict and not pretrained_state_dict:
+        raise ValueError(
+            f'None of the {len(loaded_state_dict)} checkpoint tensors matched the '
+            f'{len(model_state_dict)} parameters of the {type(model).__name__} built for this '
+            f'command; refusing to return a randomly initialised model. Check that the checkpoint '
+            f'is the kind this command expects.')
+    # A checkpoint carrying head keys is a FINETUNE checkpoint, not a pretrained backbone, so
+    # every head tensor it holds should land somewhere. If one does not, the head was rebuilt to
+    # a different shape -- a head-geometry argument that failed to survive into get_model_args(),
+    # or a --keep_cli_args that changed the readout -- and the skip loop above has just handed
+    # back a model whose head is partly random. That model trains, logs and scores without
+    # complaint. LP-FT stage 2 is where it bites, because that is the one production path that
+    # finetunes from a finetune.
+    if any(k.startswith(FINETUNE_HEAD_MARKERS) for k in loaded_state_dict):
+        unrestored = sorted(k for k in model_state_dict
+                            if k.startswith(HEAD_KEY_PREFIXES) and k not in pretrained_state_dict)
+        if unrestored and not getattr(current_args, 'allow_partial_head_restore', False):
+            raise ValueError(
+                f'Finetune checkpoint did not restore {len(unrestored)} head tensor(s), e.g. '
+                f'{unrestored[:8]}. The checkpoint carries a head but this model was built with a '
+                f'different one, so the head would be partly randomly initialised. Check that the '
+                f'head-geometry flags (--task_groups, --ffn_num_task_specific_layers, '
+                f'--ffn_task_specific_hidden_size, --finetune_readout_keys) match the checkpoint; '
+                f'`python task/check_checkpoint.py <ckpt>` prints them. Pass '
+                f'--allow_partial_head_restore to load anyway (e.g. deliberate cross-config '
+                f'transfer, where the head is meant to be re-initialised).')
+
     # Load pretrained weights
     model_state_dict.update(pretrained_state_dict)
     model.load_state_dict(model_state_dict)
@@ -877,22 +1156,14 @@ def load_checkpoint_for_prediction(path: str,
     # Check for consistency between finetune and predict arguments
     # ensuring that the model is used exactly how it was finetuned.
     finetune_predict_consistency_args = get_finetune_predict_consistency_args()
-    # features_generator describes how to build features on the fly. When the caller
-    # supplies precomputed features with --features_path it is unused -- MoleculeDatapoint
-    # refuses to accept both -- so requiring it to equal the finetune value would reject
-    # the normal inference workflow, which featurizes ahead of time and passes an .npz.
-    supplied_features = getattr(current_args, 'features_path', None)
     for key, value in vars(current_args).items():
-        if key not in finetune_predict_consistency_args:
-            continue
-        if key == 'features_generator' and supplied_features:
-            continue
-        if key not in vars(loaded_args):
-            # Checkpoint predates the argument; nothing to be inconsistent with.
-            continue
-        if value != vars(loaded_args)[key]:
-            raise ValueError(f'Argument {key} is not consistent between finetune and predict. '
-                             f'Finetune value: {vars(loaded_args)[key]}, Predict value: {value}')
+        if key in finetune_predict_consistency_args:
+            if value != vars(loaded_args)[key]:
+                raise ValueError(f'Argument {key} is not consistent between finetune and predict. '
+                                 f'Finetune value: {value}, Predict value: {vars(loaded_args)[key]}')
+
+    # Back-fill before the whitelist copy, for checkpoints predating these flags.
+    apply_legacy_arch_defaults(current_args, loaded_args, debug=debug)
 
     model_related_args = get_model_args()
     for key, value in vars(loaded_args).items():
@@ -941,7 +1212,8 @@ def get_loss_func(args: Namespace, model=None):
     if args.dataset_type == 'classification':
         return nn.BCEWithLogitsLoss(reduction='none')
     if args.dataset_type == 'regression':
-        return nn.MSELoss(reduction='none')
+        from kermt.model.models import regression_pred_loss
+        return regression_pred_loss(args)
 
     raise ValueError(f'Dataset type "{args.dataset_type}" not supported.')
 
@@ -996,9 +1268,14 @@ def save_checkpoint(path: str,
     os.replace(tmp_path, path)
 
 
-def save_model_for_restart(path:str, model, optimizer, scheduler, scaler, features_scaler, args, epoch):
+def save_model_for_restart(path:str, model, optimizer, scheduler, scaler, features_scaler, args, epoch,
+                           best_score=None, min_val_loss=None, best_epoch=None):
     """
     Save the model, optimizer, and scheduler for restart. Saves model state_dict, optimizer state_dict, scheduler state_dict, data_scaler, features_scaler, and args.
+
+    best_score / min_val_loss / best_epoch persist the "best so far" tracking state so a resumed
+    run does not reset its best-checkpoint thresholds (which would let a worse post-resume epoch
+    overwrite the best checkpoint).
     """
     # checkpoint_path is the path for pretrained model. It is not needed to restart finetuning.
     if hasattr(args, 'checkpoint_path'):
@@ -1006,6 +1283,9 @@ def save_model_for_restart(path:str, model, optimizer, scheduler, scaler, featur
     state = {
         'args': args,
         'epoch': epoch,
+        'best_score': best_score,
+        'min_val_loss': min_val_loss,
+        'best_epoch': best_epoch,
         'state_dict': model.state_dict(), # model state_dict
         'optimizer': optimizer.state_dict(),
         'scheduler': scheduler.state_dict(),
@@ -1064,3 +1344,32 @@ def get_memory_usage():
     peak_mem = process.memory_info().peak_wset / 1024 / 1024 if hasattr(process.memory_info(), 'peak_wset') else 0
     
     return current_mem, peak_mem
+
+
+def validate_task_groups(task_groups: List[int], num_tasks: int, task_names: List[str] = None, logger: logging.Logger = None):
+    """Validate and log task-group assignments.
+
+    :param task_groups: List of task groups.
+    :param num_tasks: Number of tasks.
+    :param task_names: List of task names.
+    :param logger: Logger.
+    """
+
+    assert len(task_groups) == num_tasks, \
+        "All tasks must be assigned to a group."
+
+    arr = np.array(task_groups)
+    if arr.dtype.kind not in {'i', 'u'}:
+        raise ValueError("task_groups must be a list of integers.")
+    if not np.all(np.diff(arr) >= 0):
+        raise ValueError("task_groups must be a list of monotonically increasing integers.")
+
+    if task_names is not None:
+        header = "{:<8}  {:<30}  {:<15}".format("Task #", "Task Name", "Task Group")
+        logger("Task-group assignments:")
+        logger("-" * len(header))
+        logger(header)
+        logger("-" * len(header))
+        for i, (task_name, group) in enumerate(zip(task_names, task_groups)):
+            logger("{:<8}  {:<30}  {:<15}".format(i, str(task_name), str(group)))
+        logger("-" * len(header))

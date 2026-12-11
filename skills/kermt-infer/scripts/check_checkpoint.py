@@ -117,6 +117,17 @@ ARCH_KEYS = (
     "backbone",
     "embedding_output_type",
     "self_attention",
+    # Opt-in encoder corrections (kermt/util/parsing.py::add_encoder_fix_args).
+    # Three of them change no parameter shape, so they cannot be recovered from
+    # the state dict — a continue-pretrain that guessed them would load every
+    # weight cleanly and then train a different architecture. Report whatever
+    # saved_args holds; a ckpt predating a flag reports None and the caller
+    # backfills the legacy value.
+    "attn_scope",
+    "dyn_depth_share",
+    "zero_pad_row",
+    "attach_fea",
+    "encode_dyn_depth",
 )
 
 
@@ -308,6 +319,27 @@ def _arch_from_shapes(state_dict: dict[str, Any], arch: dict[str, Any]) -> tuple
     return arch, warnings
 
 
+def _infer_latent_arch(state_dict: dict[str, Any]) -> str | None:
+    """Read the latent head's architecture off the state dict.
+
+    `--latent_arch` postdates the cmim/hybrid checkpoints in circulation, so
+    saved_args usually can't answer. The two heads build different layers
+    (kermt/model/models.py), which makes this exact rather than a guess:
+
+        gaussian -> latent_dist.fc_mean_logscale.*   (mean+log_scale projection)
+        concat   -> latent_dist.branch_projs.*       (per-readout projections)
+
+    Returns None when neither is present (not a latent-bearing ckpt).
+    """
+    for key in state_dict:
+        if ".branch_projs." in key or key.startswith("branch_projs."):
+            return "concat"
+    for key in state_dict:
+        if ".fc_mean_logscale." in key or key.startswith("fc_mean_logscale."):
+            return "gaussian"
+    return None
+
+
 def _apply_mode_contract(mode: str, classification: dict[str, Any]) -> list[str]:
     """Return a list of error messages if `classification` violates the mode contract."""
     errors: list[str] = []
@@ -444,6 +476,19 @@ def validate(mode: str, ckpt_path: str) -> dict[str, Any]:
             }
         except Exception as exc:  # noqa: BLE001
             result["warnings"].append(f"could not serialize saved_args: {type(exc).__name__}: {exc}")
+
+    # latent_arch postdates every cmim/hybrid ckpt in circulation, and
+    # run_pretrain_local.py requires it to rebuild the right latent head.
+    # Recover it from the state dict rather than defaulting, so a concat ckpt
+    # is never silently reconstructed as gaussian.
+    if isinstance(result.get("saved_args"), dict) and result["saved_args"].get("latent_arch") is None:
+        inferred = _infer_latent_arch(state_dict)
+        if inferred is not None:
+            result["saved_args"]["latent_arch"] = inferred
+            result["warnings"].append(
+                f"latent_arch absent from saved_args; inferred '{inferred}' from the "
+                "latent head's parameters"
+            )
 
     result["ok"] = not result["errors"]
     return result

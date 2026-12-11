@@ -1,6 +1,6 @@
 ---
 name: kermt-embed
-description: Extract per-molecule embeddings from any encoder-bearing KERMT checkpoint. Use a local checkpoint or optionally download a pinned Hugging Face model bundle using HF_TOKEN if configured. Run containerized embedding extraction and write model bundles, per-readout .npy embeddings, canonical SMILES, and validity arrays to user-selected host directories.
+description: Extract per-molecule embeddings from any encoder-bearing KERMT checkpoint. Use a local checkpoint or optionally download a pinned Hugging Face model bundle using HF_TOKEN if configured. Run containerized embedding extraction and write model bundles, per-readout .npy embeddings, and a metadata.pkl holding canonical SMILES and per-row validity to user-selected host directories.
 license: Apache-2.0
 compatibility: Requires docker, nvidia-container-toolkit, and a CUDA-capable NVIDIA GPU. Designed for Claude Code, Codex, and Nemotron.
 metadata:
@@ -42,7 +42,7 @@ run directory.
 - **VRAM**: ≥ 4 GB for the default `batch_size 64`.
 - **Disk**: depends on output size — roughly a few MB per 1k molecules at
   `hidden 800` per readout, so ~10–20 MB per 1k molecules across the 4
-  readouts. Plus a small `canonical_smiles.npy` + `validity.npy` per run.
+  readouts. Plus a small `metadata.pkl` per run.
 - **Driver / CUDA**: any host supporting CUDA 12.6.
 
 ## Inputs
@@ -57,13 +57,13 @@ Checkpoint (optional — defaults to the released model if omitted):
 - `--ckpt <path>` — any encoder-bearing checkpoint. Grover_base, cmim,
   hybrid, and finetuned ckpts are all accepted. The validator only refuses
   ckpts with no encoder. **If omitted**, the skill offers to download the
-  released pretrained hybrid model **nvidia/NV-KERMT-70M-v2** and embed with
+  released pretrained hybrid model **nvidia/NV-KERMT-70M-v2-1** and embed with
   it — see "Resolve & validate the checkpoint" (workflow step 3).
 - `--pretrained-release` — explicit opt-in to use the released model without
   the interactive prompt (for non-interactive / agent runs). Mutually
   exclusive with `--ckpt`.
 - `--model-dir <dir>` — where to save the downloaded bundle (default
-  `$KERMT_REPO/models/NV-KERMT-70M-v2/`). An already-complete bundle there is
+  `$KERMT_REPO/models/NV-KERMT-70M-v2-1/`). An already-complete bundle there is
   reused, not re-downloaded.
 
 Optional:
@@ -90,22 +90,22 @@ Let `$KERMT_REPO` be the path to your kermt repo checkout.
 3. **Resolve & validate the checkpoint.**
 
    **Resolve — only if `--ckpt` was omitted.** Default to the released
-   pretrained hybrid model **nvidia/NV-KERMT-70M-v2**:
+   pretrained hybrid model **nvidia/NV-KERMT-70M-v2-1**:
    - **Consent gate.** Unless `--pretrained-release` was passed, ask the user:
-     "No checkpoint given — download the released model nvidia/NV-KERMT-70M-v2
-     (NVIDIA Open Model License, https://huggingface.co/nvidia/NV-KERMT-70M-v2)
+     "No checkpoint given — download the released model nvidia/NV-KERMT-70M-v2-1
+     (NVIDIA Open Model Agreement, https://huggingface.co/nvidia/NV-KERMT-70M-v2-1)
      and embed with it? [y/N]". **Never download without an explicit yes** (or
      `--pretrained-release`). If both `--ckpt` and `--pretrained-release` are
      given, abort — they conflict.
-   - **Save location.** Default `$KERMT_REPO/models/NV-KERMT-70M-v2/`; honor
+   - **Save location.** Default `$KERMT_REPO/models/NV-KERMT-70M-v2-1/`; honor
      `--model-dir <dir>` if given. An already-complete bundle is reused.
-   - **Download** (foreground; ~282 MB on first fetch):
+   - **Download** (foreground; ~283 MB on first fetch):
      ```
      "$SKILL_DIR/scripts/kermt_container.sh" run --model-dir <save-dir> -- \
          "python /skill/scripts/fetch_released_model.py --out /model"
      ```
      Parse the JSON; abort on `ok: false` (surface `errors`). On success set
-     `<user-ckpt> = <save-dir>/kermt_contrastive_v2.0.pt`.
+     `<user-ckpt> = <save-dir>/kermt_contrastive_v2.1.pt`.
 
    **Validate** the resolved (or user-provided) ckpt:
    ```
@@ -155,7 +155,7 @@ Let `$KERMT_REPO` be the path to your kermt repo checkout.
 ## Hard rules
 
 - **Never download the released model without consent.** When `--ckpt` is
-  omitted, download `nvidia/NV-KERMT-70M-v2` only after an explicit user "yes"
+  omitted, download `nvidia/NV-KERMT-70M-v2-1` only after an explicit user "yes"
   or an explicit `--pretrained-release` flag. `--ckpt` and
   `--pretrained-release` are mutually exclusive.
 - **Never modify the user's ckpt.** The runner reads-only via
