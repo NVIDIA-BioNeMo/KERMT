@@ -502,9 +502,11 @@ class KERMTTrainer:
             # once per step and reuse it below (accumulators + the periodic metrics dict),
             # instead of re-triggering a sync for the same value at each use site.
             loss_val = loss.item()
-            av_loss_val = av_loss.item()
-            bv_loss_val = bv_loss.item()
-            fg_loss_val = fg_loss.item()
+            # In embedding_output_type=atom (or bond) mode the vocab loss returns a plain float
+            # 0.0 for the branch with no embeddings, so guard every component, not just dist.
+            av_loss_val = av_loss.item() if not isinstance(av_loss, float) else av_loss
+            bv_loss_val = bv_loss.item() if not isinstance(bv_loss, float) else bv_loss
+            fg_loss_val = fg_loss.item() if not isinstance(fg_loss, float) else fg_loss
             av_dist_loss_val = av_dist_loss.item() if type(av_dist_loss) != float else av_dist_loss
             bv_dist_loss_val = bv_dist_loss.item() if type(bv_dist_loss) != float else bv_dist_loss
             fg_dist_loss_val = fg_dist_loss.item() if type(fg_dist_loss) != float else fg_dist_loss
