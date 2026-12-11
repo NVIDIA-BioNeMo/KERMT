@@ -1,18 +1,3 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-# http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 # MIT License
 
 # Copyright (c) 2021 Tencent AI Lab.  All rights reserved.
@@ -34,6 +19,22 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
+
+# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#
+# The following notice applies to NVIDIA-authored modifications only.
+# Existing third-party attribution and license notices remain applicable.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use the NVIDIA modifications except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, the NVIDIA
+# modifications are distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
 """
 The cross validation function for finetuning.
 This implementation is adapted from
@@ -76,17 +77,25 @@ def cross_validate(args: Namespace, logger: Logger = None,
     # Initialize relevant variables
     init_seed = args.seed
     save_dir = args.save_dir
-    task_names = get_task_names(args.data_path)
+    task_names = get_task_names(args.data_path, args.use_compound_names)
 
     if args.wandb_project and rank == 0:
         wandb.login()
+        # entity is passed explicitly rather than left to the account default: the default may
+        # point at a different user/team than the one the project was created under, and WandB
+        # then auto-creates a same-named project there instead of failing.
         wandb.init(
+            entity=getattr(args, "wandb_entity", None),
             project=getattr(args, "wandb_project", "grover"),
             name=getattr(args, "wandb_run_name", None),
+            # None rather than [] -- wandb treats an empty list as "clear the tags", which would
+            # wipe tags set by hand in the UI on a resumed run.
+            tags=(getattr(args, "wandb_tags", None) or None),
             config=vars(args),
             dir=args.save_dir if hasattr(args, "save_dir") else None,
             resume="allow"
         )
+        print(f"WandB run: {wandb.run.url if wandb.run is not None else '(none)'}")
 
     # Run training with different random seeds for each fold
     all_scores = []

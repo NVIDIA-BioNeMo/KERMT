@@ -1,7 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import numpy as np
 import torch
 
-from kermt.util.utils import load_checkpoint, initialize_weights, get_ffn_layer_names, get_loss_func, build_optimizer, build_lr_scheduler
+from kermt.util.utils import load_checkpoint, initialize_weights, get_head_param_names, get_loss_func, build_optimizer, build_lr_scheduler
 from torch.utils.data import DataLoader
 from task.train import train, load_data
 from kermt.data import MolCollator
@@ -21,7 +24,7 @@ def test_frozen_encoder(finetune_args):
     if args.gpu is not None:
         torch.cuda.set_device(idx)
 
-    features_scaler, scaler, shared_dict, test_data, train_data, val_data = load_data(args, print, None)
+    features_scaler, scaler, shared_dict, test_data, train_data, val_data, _ = load_data(args, print, None)
 
 
     # Set up test set evaluation
@@ -34,8 +37,8 @@ def test_frozen_encoder(finetune_args):
     pretrained_model_state_dict = model.state_dict()
 
     # Initialize weights of (parts of) the model that are not frozen
-    initialize_weights(model=model, distinct_init=args.distinct_init, model_idx=0, init_param_names = get_ffn_layer_names(model))
-    print(f"get_ffn_layer_names(model): {get_ffn_layer_names(model)}")
+    initialize_weights(model=model, distinct_init=args.distinct_init, model_idx=0, init_param_names = get_head_param_names(model))
+    print(f"get_head_param_names(model): {get_head_param_names(model)}")
 
     # Get loss and metric functions
     loss_func = get_loss_func(args, model)
@@ -67,6 +70,9 @@ def test_frozen_encoder(finetune_args):
         model=model,
         data=train_data,
         loss_func=loss_func,
+        # train() gained a required mtl_loss parameter; production passes None unless
+        # args.use_mtl_loss is set (task/train.py:258-261), which this test does not set.
+        mtl_loss=None,
         optimizer=optimizer,
         scheduler=scheduler,
         args=args,

@@ -77,7 +77,7 @@ Checkpoint (optional — defaults to the released model if omitted):
   a grover_base (with vocab heads), cmim, or hybrid ckpt; the validator
   rejects everything else with a redirect to the correct workflow. **If
   omitted**, the skill offers to download the released pretrained hybrid model
-  **nvidia/NV-KERMT-70M-v2** and continue-pretrain from it — see "Resolve &
+  **nvidia/NV-KERMT-70M-v2-1** and continue-pretrain from it — see "Resolve &
   validate the checkpoint" (workflow step 3). The released bundle ships its
   three vocab files alongside the ckpt, so the authoritative-vocab pass-through
   (step 5) works automatically.
@@ -85,7 +85,7 @@ Checkpoint (optional — defaults to the released model if omitted):
   the interactive prompt (for non-interactive / agent runs). Mutually
   exclusive with `--ckpt`.
 - `--model-dir <dir>` — where to save the downloaded bundle (default
-  `$KERMT_REPO/models/NV-KERMT-70M-v2/`). An already-complete bundle there is
+  `$KERMT_REPO/models/NV-KERMT-70M-v2-1/`). An already-complete bundle there is
   reused, not re-downloaded.
 
 Optional:
@@ -190,22 +190,22 @@ host; the helper bind-mounts them at known container paths.
 3. **Resolve & validate the checkpoint.**
 
    **Resolve — only if `--ckpt` was omitted.** Default to the released
-   pretrained hybrid model **nvidia/NV-KERMT-70M-v2**:
+   pretrained hybrid model **nvidia/NV-KERMT-70M-v2-1**:
    - **Consent gate.** Unless `--pretrained-release` was passed, ask the user:
-     "No checkpoint given — download the released model nvidia/NV-KERMT-70M-v2
-     (NVIDIA Open Model License, https://huggingface.co/nvidia/NV-KERMT-70M-v2)
+     "No checkpoint given — download the released model nvidia/NV-KERMT-70M-v2-1
+     (NVIDIA Open Model Agreement, https://huggingface.co/nvidia/NV-KERMT-70M-v2-1)
      and continue-pretrain from it? [y/N]". **Never download without an
      explicit yes** (or `--pretrained-release`). If both `--ckpt` and
      `--pretrained-release` are given, abort — they conflict.
-   - **Save location.** Default `$KERMT_REPO/models/NV-KERMT-70M-v2/`; honor
+   - **Save location.** Default `$KERMT_REPO/models/NV-KERMT-70M-v2-1/`; honor
      `--model-dir <dir>` if given. An already-complete bundle is reused.
-   - **Download** (foreground; ~282 MB on first fetch):
+   - **Download** (foreground; ~283 MB on first fetch):
      ```
      "$SKILL_DIR/scripts/kermt_container.sh" run --model-dir <save-dir> -- \
          "python /skill/scripts/fetch_released_model.py --out /model"
      ```
      Parse the JSON; abort on `ok: false` (surface `errors`). On success set
-     `<user-ckpt> = <save-dir>/kermt_contrastive_v2.0.pt`. The bundle's three
+     `<user-ckpt> = <save-dir>/kermt_contrastive_v2.1.pt`. The bundle's three
      vocab files land in `<save-dir>` too, so step 5's `--vocab-dir`
      auto-detection (which looks in the ckpt's parent directory) finds them
      with no extra work.
@@ -290,7 +290,7 @@ host; the helper bind-mounts them at known container paths.
 ## Hard rules
 
 - **Never download the released model without consent.** When `--ckpt` is
-  omitted, download `nvidia/NV-KERMT-70M-v2` only after an explicit user "yes"
+  omitted, download `nvidia/NV-KERMT-70M-v2-1` only after an explicit user "yes"
   or an explicit `--pretrained-release` flag. `--ckpt` and
   `--pretrained-release` are mutually exclusive.
 - **Never modify the user's input ckpt.** The runner symlinks it into the
@@ -304,8 +304,11 @@ host; the helper bind-mounts them at known container paths.
   `kermt-monitor` for progress.
 - **Echo applied defaults back to the user.** The `args_applied` field of
   `run.json` records every flag's value + source (user / default-config /
-  auto-1gpu / auto-multi-gpu). Skill should surface a summary of any flag
-  not user-specified so the user knows what was assumed.
+  auto-1gpu / auto-multi-gpu / auto-no-cuik-molmaker). Skill should surface a
+  summary of any flag not user-specified so the user knows what was assumed.
+  `auto-no-cuik-molmaker` means the host has no usable cuik-molmaker (e.g.
+  an arm64 image built before the Dockerfile installed the real package; rebuild
+  it), so the config default was downgraded to the RDKit featurization path.
 
 ## Common errors
 

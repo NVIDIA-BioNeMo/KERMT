@@ -3,7 +3,7 @@
 
 """Opt-in end-to-end tests for the released-model download path.
 
-These perform a REAL Hugging Face download (~282 MB) of nvidia/NV-KERMT-70M-v2
+These perform a REAL Hugging Face download (~283 MB) of nvidia/NV-KERMT-70M-v2-1
 and then drive each applicable downstream workflow (embed / finetune /
 continue-pretrain) from the downloaded bundle. They are marked `slow` and are
 SKIPPED by default; opt in with `--run-slow`, and run inside the kermt
@@ -32,7 +32,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = REPO_ROOT / "skills" / "_shared" / "scripts"
-CKPT_NAME = "kermt_contrastive_v2.0.pt"
+CKPT_NAME = "kermt_contrastive_v2.1.pt"
 
 FINETUNE_CSV = REPO_ROOT / "tests" / "data" / "finetune" / "train.csv"
 EMBED_CSV = REPO_ROOT / "tests" / "data" / "finetune" / "test.csv"

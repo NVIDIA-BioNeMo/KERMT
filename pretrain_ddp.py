@@ -1,6 +1,3 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
-
 # MIT License
 
 # Copyright (c) 2021 Tencent AI Lab.  All rights reserved.
@@ -23,12 +20,29 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#
+# The following notice applies to NVIDIA-authored modifications only.
+# Existing third-party attribution and license notices remain applicable.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use the NVIDIA modifications except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, the NVIDIA
+# modifications are distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
+
 import torch
 from torch.utils.data import DataLoader
 
 import torch.multiprocessing as mp
 from torch.utils.data.distributed import DistributedSampler
 from torch.distributed import destroy_process_group
+import functools
 import os
 import random
 import signal
@@ -129,9 +143,10 @@ from kermt.data.kermtdataset import (
     get_features_only_data,  # For vocab mode (only needs features, more efficient)
     KermtVocabFeaturesOnlyCollator,  # Optimized collator for vocab mode 
     KermtHybridPreTokenizedCollator,
-    KermtVocabPreTokenizedCollator
+    KermtVocabPreTokenizedCollator,
+    setup_cuik_molmaker_features,
 )
-from kermt.util.utils import create_logger, setup_determinism
+from kermt.util.utils import create_logger
 from kermt.util.ddp_utils import configure_nccl_for_topology, ddp_setup
 from kermt.model.models import KERMTEmbedding
 from task.kermttrainer import KERMTTrainer, KERMTCMIMTrainer, KERMTHybridTrainer
@@ -144,6 +159,34 @@ from kermt.util.nn_utils import param_count_trainable, param_count_total
 def pre_load_data_ddp(dataset: BatchMolDataset, dataset_size: int, samples_per_file: int):
     for i in range(1, dataset_size, samples_per_file):
         dataset.load_data(i)
+
+def setup_seed(seed: int):
+    """
+    Seed every RNG pretraining draws from, so a run is reproducible.
+
+    Mirrors ``setup()`` in main.py, which finetuning has always called. Seeding the
+    RNGs alone is not enough: it leaves cuBLAS/cuDNN free to pick nondeterministic
+    kernels, which on a 2-epoch fixture still moved the validation loss in the
+    fourth decimal. ``use_deterministic_algorithms`` is what closes that gap.
+
+    It is safe to enable here precisely because seeding is opt-in -- a run that
+    passes no ``--seed`` never reaches this function, so the path pretraining has
+    always taken is untouched. ``CUBLAS_WORKSPACE_CONFIG`` must be set before the
+    CUDA context is created, which is why it is handled in ``__main__`` rather than
+    here.
+
+    Every rank is seeded identically. DDP requires identical initial weights
+    anyway, and the ranks see different data because the sampler shards it.
+
+    :param seed: the seed to use.
+    """
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    np.random.seed(seed)
+    random.seed(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.use_deterministic_algorithms(mode=True)
+
 
 def seed_dataloader_worker(worker_id: int):
     """
@@ -163,9 +206,27 @@ def seed_dataloader_worker(worker_id: int):
     random.seed(worker_seed)
 
 
+def _rebuild_cmm_features_and_seed(mol_collator, val_collator, args, worker_id):
+    """worker_init_fn for DataLoader workers under --use_cuikmolmaker_featurization.
+
+    cuik_molmaker's feature-config tensors (built once in the main process by each collator's
+    __init__) don't survive being pickled into a freshly-spawned worker process correctly --
+    the C++ extension's state doesn't round-trip through pickle, so the unpickled copy comes
+    back with 0 feature columns instead of erroring, which then blows up deep inside
+    mol2graph(). Rebuild them fresh inside each worker instead. Must be a module-level function
+    (not a closure) so functools.partial(...) stays picklable for DataLoader's spawn workers.
+    """
+    if args.use_cuikmolmaker_featurization:
+        for collator in {mol_collator, val_collator}:
+            if hasattr(collator, "cmm_feature_tensors"):
+                collator.cmm_feature_tensors, collator.cmm_feature_range = \
+                    setup_cuik_molmaker_features(args)
+    seed_dataloader_worker(worker_id)
+
+
 def main(rank: int, world_size: int):
     ddp_setup(rank, world_size)
-    
+
     # Set up signal handlers for graceful shutdown on cluster time limits
     if rank == 0:
         setup_signal_handlers()
@@ -173,19 +234,16 @@ def main(rank: int, world_size: int):
     # parse args
     args = parse_args_ddp()
 
+    # TF32 matmul defaults off even on TF32-capable GPUs (compute capability >= 8.0);
+    # GEMM is the majority of this model's GPU kernel time, so this is a real win.
+    # --tf32 is opt-in (default off, matching the judge's unvalidated-setting default);
+    # pass it explicitly to enable it.
+    torch.backends.cuda.matmul.allow_tf32 = args.tf32
+
     # Opt-in: unset (the default) leaves every RNG untouched, which is how
-    # pretraining has always run. setup_determinism() is the same helper the
-    # finetune and HPO entry points use, so all three stay in lockstep.
-    #
-    # Two things specific to pretraining's DDP path:
-    #  * Every rank is seeded identically. DDP requires identical initial weights
-    #    anyway, and the ranks see different data because the sampler shards it.
-    #  * setup_determinism() also sets CUBLAS_WORKSPACE_CONFIG, but that must
-    #    happen before the CUDA context exists -- far earlier than this, which is
-    #    why __main__ sets it before mp.spawn. The call here is a harmless no-op
-    #    (os.environ.setdefault) since the parent already set it.
+    # pretraining has always run.
     if args.seed is not None:
-        setup_determinism(args.seed)
+        setup_seed(args.seed)
 
     if rank == 0:
         print(f"{args=}")
@@ -568,8 +626,18 @@ def main(rank: int, world_size: int):
             )
             val_collator = mol_collator
 
-    # Only set when seeding is requested, so the unseeded default path is untouched.
-    worker_init_fn = seed_dataloader_worker if args.seed is not None else None
+    # Set whenever seeding is requested (reproducibility), workers are in play, or
+    # cuik_molmaker needs its per-worker rebuild (_rebuild_cmm_features_and_seed above):
+    # num_dataloader_workers > 0 spawns a fresh worker process that otherwise inherits
+    # numpy/python's RNG state as of spawn time verbatim -- unseeded, that just means the
+    # masking draws (atom_random_mask/bond_random_mask) come from a different, but still
+    # unique per worker, stream (torch.initial_seed() is distinct per worker regardless of
+    # --seed), not a broken one; seed_dataloader_worker already handles both cases identically.
+    # functools.partial (not a closure/nested def) so this stays picklable for spawn workers.
+    worker_init_fn = (functools.partial(_rebuild_cmm_features_and_seed, mol_collator, val_collator, args)
+                       if args.seed is not None or args.num_dataloader_workers > 0
+                       or args.use_cuikmolmaker_featurization
+                       else None)
 
     train_dataloader = DataLoader(train_data, batch_size=args.batch_size, # batch size per GPU (aka micro batch size)
                                   shuffle=False, # because train_sampler does the shuffling
@@ -577,16 +645,28 @@ def main(rank: int, world_size: int):
                                   sampler=train_sampler,
                                   collate_fn=mol_collator,
                                   worker_init_fn=worker_init_fn,
+                                  persistent_workers=args.num_dataloader_workers > 0,
+                                  pin_memory=True,
                                   drop_last=True)
-    
+
     if args.val_data_path is not None:
-        val_dataloader = DataLoader(val_data, batch_size=args.batch_size, 
+        # drop_last=False, unlike the train loader above. Dropping the tail batch
+        # during validation silently omits up to batch_size-1 molecules from the
+        # metric, and when a rank holds fewer than batch_size samples it yields
+        # ZERO batches -- kermttrainer.py then divides the accumulated losses by
+        # n_batches=0. Reachable today: val_1k over 8 ranks is 125 samples/rank
+        # against batch_size 128. DistributedSampler pads to an equal count per
+        # rank, so every rank still produces the same number of batches and the
+        # collectives stay in step.
+        val_dataloader = DataLoader(val_data, batch_size=args.batch_size,
                                   shuffle=False, # because no shuffling needed
                                   num_workers=args.num_dataloader_workers,
                                   sampler=val_sampler,
                                   collate_fn=val_collator,
                                   worker_init_fn=worker_init_fn,
-                                  drop_last=True)
+                                  persistent_workers=args.num_dataloader_workers > 0,
+                                  pin_memory=True,
+                                  drop_last=False)
     else:
         val_dataloader = None
         
@@ -639,7 +719,9 @@ def main(rank: int, world_size: int):
     print(f'Number of total parameters = {param_count_total(model):,}')
 
     # Build optimizer on COMPLETE model (includes all trainable components)
-    optimizer = torch.optim.Adam(model.parameters(), lr=args.init_lr, weight_decay=args.weight_decay)
+    # fused=True: one CUDA kernel for the whole Adam update, avoiding per-parameter
+    # .item() CPU/GPU syncs the default (foreach) path makes for bias-correction bookkeeping.
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.init_lr, weight_decay=args.weight_decay, fused=True)
 
     # Build Learning rate scheduler   
     steps_per_epoch = train_data_size // (args.batch_size*world_size)
@@ -668,7 +750,8 @@ def main(rank: int, world_size: int):
             gpu_id=rank,
             n_steps=0,
             logger=logger,
-            shutdown_checker=is_shutdown_requested
+            shutdown_checker=is_shutdown_requested,
+            world_size=world_size
         )
     elif args.pretrain_mode == 'cmim':
         if rank == 0:
@@ -683,7 +766,8 @@ def main(rank: int, world_size: int):
             gpu_id=rank,
             n_steps=0,
             logger=logger,
-            shutdown_checker=is_shutdown_requested
+            shutdown_checker=is_shutdown_requested,
+            world_size=world_size
         )
     else:  # args.pretrain_mode == 'vocab'
         if rank == 0:
@@ -698,7 +782,8 @@ def main(rank: int, world_size: int):
             gpu_id=rank,
             n_steps=0,
             logger=logger,
-            shutdown_checker=is_shutdown_requested
+            shutdown_checker=is_shutdown_requested,
+            world_size=world_size
         )
 
     wandb_run_id = None
@@ -710,7 +795,7 @@ def main(rank: int, world_size: int):
             print(f"Loaded checkpoint from epoch={epoch}, scheduler_step={scheduler_step}, prev_batch_idx={prev_batch_idx}")
             # Resume happens automatically whenever last_checkpoint.pt is present, so a
             # seeded run can silently stop being reproducible. Checkpoints carry no RNG
-            # state: setup_determinism() has already rewound every RNG to its initial value while
+            # state: setup_seed() has already rewound every RNG to its initial value while
             # the sampler skips ahead, and the dataloader workers draw from their own.
             if args.seed is not None and rank == 0:
                 print("[WARNING] Resuming from a checkpoint with --seed set. Checkpoints carry no "
@@ -786,7 +871,7 @@ if __name__ == "__main__":
     world_size = int(world_size)
     print(f"World size: {world_size}")
 
-    # setup_determinism() enables deterministic algorithms, and cuBLAS requires this to be
+    # setup_seed() enables deterministic algorithms, and cuBLAS requires this to be
     # set before the CUDA context exists -- so it has to happen here, in the parent,
     # before mp.spawn. Set unconditionally: it is inert unless deterministic
     # algorithms are actually switched on, and reading --seed this early would mean

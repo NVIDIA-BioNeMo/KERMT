@@ -1,18 +1,3 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-# http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 # MIT License
 
 # Copyright (c) 2021 Tencent AI Lab.  All rights reserved.
@@ -34,10 +19,25 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
+
+# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#
+# The following notice applies to NVIDIA-authored modifications only.
+# Existing third-party attribution and license notices remain applicable.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use the NVIDIA modifications except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, the NVIDIA
+# modifications are distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
 """
 The fingerprint generation function.
 """
-import copy
 from argparse import Namespace
 from logging import Logger
 from typing import List
@@ -64,13 +64,10 @@ def do_generate(model: nn.Module,
     :return: A list of fingerprints.
     """
     model.eval()
-    # Disable bond dropout locally without mutating the shared args (same pattern
-    # as predict(); see issue #22).
-    args_copy = copy.copy(args)
-    args_copy.bond_drop_rate = 0
+    args.bond_drop_rate = 0
     preds = []
 
-    mol_collator = MolCollator(args=args_copy, shared_dict={})
+    mol_collator = MolCollator(args=args, shared_dict={})
 
     num_workers = 0
     mol_loader = DataLoader(data,

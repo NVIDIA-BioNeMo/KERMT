@@ -1,6 +1,3 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
-
 # MIT License
 
 # Copyright (c) 2021 Tencent AI Lab.  All rights reserved.
@@ -22,6 +19,22 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
+
+# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#
+# The following notice applies to NVIDIA-authored modifications only.
+# Existing third-party attribution and license notices remain applicable.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use the NVIDIA modifications except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, the NVIDIA
+# modifications are distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
 import pytest
 import torch
 import pandas as pd
@@ -30,11 +43,7 @@ from kermt.data.molgraph import MolGraph, mol2graph
 from kermt.util.features import get_feature_range
 
 import cuik_molmaker
-from kermt.util._cuik_compat import (
-    atom_onehot_feature_names_to_tensor,
-    atom_float_feature_names_to_tensor,
-    bond_feature_names_to_tensor,
-)
+
 
 @pytest.mark.parametrize("bond_drop_rate", [0.0, 0.1, 0.2, 0.3])
 def test_cuik_molmaker_featurization(bond_drop_rate: float):
@@ -48,15 +57,15 @@ def test_cuik_molmaker_featurization(bond_drop_rate: float):
                         "ring-size",
                         ]
 
-    cmm_feature_arrays["atom_onehot"] = atom_onehot_feature_names_to_tensor(atom_onehot_props)
+    cmm_feature_arrays["atom_onehot"] = cuik_molmaker.atom_onehot_feature_names_to_array(atom_onehot_props)
     atom_float_props = ["aromatic", "mass",
                         "hydrogen-bond-acceptor",
                             "hydrogen-bond-donor",
                             "acidic", "basic"
                             ]
-    cmm_feature_arrays["atom_float"] = atom_float_feature_names_to_tensor(atom_float_props)
+    cmm_feature_arrays["atom_float"] = cuik_molmaker.atom_float_feature_names_to_array(atom_float_props)
     bond_props = ["is-null", "bond-type-onehot", "conjugated", "in-ring", "stereo"]
-    cmm_feature_arrays["bond"] = bond_feature_names_to_tensor(bond_props)
+    cmm_feature_arrays["bond"] = cuik_molmaker.bond_feature_names_to_array(bond_props)
 
     # Get feature ranges for cuik-molmaker
     cmm_feature_range = get_feature_range(atom_onehot_props, atom_float_props)

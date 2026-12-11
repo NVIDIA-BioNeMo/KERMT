@@ -45,7 +45,8 @@
     "activation": "PReLU",
     "backbone": "gtrans",
     "embedding_output_type": "both",
-    "self_attention": false
+    "self_attention": false,
+    "zero_pad_row": true
   },
 
   "_about_gpu_selection": "GPU selection is auto-detected at runtime, not a default here. The pretrain runner uses torch.cuda.device_count() and dispatches single-GPU or DDP accordingly. Override with --gpus 0,2 if you want a specific subset."

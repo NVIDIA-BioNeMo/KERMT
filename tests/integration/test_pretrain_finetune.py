@@ -1,6 +1,3 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
-
 # MIT License
 
 # Copyright (c) 2021 Tencent AI Lab.  All rights reserved.
@@ -22,6 +19,22 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
+
+# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#
+# The following notice applies to NVIDIA-authored modifications only.
+# Existing third-party attribution and license notices remain applicable.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use the NVIDIA modifications except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, the NVIDIA
+# modifications are distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
 import pytest
 
 
@@ -29,7 +42,7 @@ import subprocess
 import os
 import shutil
 
-def pretrain_ddp(data_dir, world_size):
+def pretrain_ddp(data_dir, world_size, pretrain_mode="vocab", smiles_vocab_path=None, epochs=2):
     # Set up environment variable for WORLD_SIZE
     env = os.environ.copy()
     env["WORLD_SIZE"] = str(world_size)
@@ -39,7 +52,8 @@ def pretrain_ddp(data_dir, world_size):
         "python", "pretrain_ddp.py",
         "--train_data_path", str(data_dir / "pretrain/train_9k"),
         "--val_data_path", str(data_dir / "pretrain/val_1k"),
-        "--save_dir", f"test_run/pretrain/model/train_val_ws{world_size}",
+        "--save_dir", (f"test_run/pretrain/model/train_val_ws{world_size}" if pretrain_mode == "vocab"
+                       else f"test_run/pretrain/model/train_val_ws{world_size}_{pretrain_mode}"),
         "--atom_vocab_path", str(data_dir / "pretrain/pretrain_atom_vocab.json"),
         "--bond_vocab_path", str(data_dir / "pretrain/pretrain_bond_vocab.json"),
         "--batch_size", "32",
@@ -47,7 +61,7 @@ def pretrain_ddp(data_dir, world_size):
         "--depth", "6",
         "--num_attn_head", "4",
         "--hidden_size", "800",
-        "--epochs", "2",
+        "--epochs", str(epochs),
         "--init_lr", "1E-5",
         "--max_lr", "1.5E-4",
         "--final_lr", "1E-5",
@@ -58,7 +72,10 @@ def pretrain_ddp(data_dir, world_size):
         "--embedding_output_type", "both",
         "--tensorboard",
         "--save_interval", "100",
+        "--pretrain_mode", pretrain_mode,
     ]
+    if pretrain_mode in ("cmim", "hybrid"):
+        cmd += ["--smiles_vocab_path", str(smiles_vocab_path)]
 
     # Run the command and check for successful execution
     result = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -155,6 +172,31 @@ def test_pretrain_ddp_finetune(data_dir):
         print(f"Pre-trained with world size {world_size} completed")
     else:
         print(f"Skipping multi-GPU test (only {num_gpus} GPU(s) available)")
+
+
+@pytest.mark.parametrize("pretrain_mode", ["cmim", "hybrid"])
+def test_pretrain_ddp_single_gpu_non_vocab_modes(data_dir, pretrain_smiles_vocab_path, pretrain_mode):
+    """Regression test for a bug found in code review: at WORLD_SIZE==1,
+    pretrain_ddp.py wraps the model in _SingleProcessModel instead of real DDP to skip DDP's
+    per-step bookkeeping. Real DDP(device_ids=[gpu]) also moves every forward input onto that
+    GPU; _SingleProcessModel didn't, and the cmim/hybrid trainers rely on that move for the
+    decoder's token tensors (unlike the vocab trainer, which moves its own inputs -- see
+    kermttrainer.py's targets[...].to(self.gpu_id) calls). So single-GPU cmim/hybrid pretrain
+    crashed in the first forward pass with a CPU/GPU device mismatch, while plain single-GPU
+    vocab-mode pretrain (test_pretrain_ddp_finetune above) was unaffected and never caught it.
+
+    1 epoch, not test_pretrain_ddp_finetune's 2: this only needs to get through one forward/
+    backward pass to catch the crash, not measure training quality.
+    """
+    os.makedirs("test_run", exist_ok=True)
+    try:
+        pretrain_ddp(data_dir, world_size=1, pretrain_mode=pretrain_mode,
+                     smiles_vocab_path=pretrain_smiles_vocab_path, epochs=1)
+        assert os.path.exists(f"test_run/pretrain/model/train_val_ws1_{pretrain_mode}/last_checkpoint.pt"), \
+            f"Checkpoint file from {pretrain_mode} pretrain not found"
+    finally:
+        if os.path.exists("test_run"):
+            shutil.rmtree("test_run")
 
     # Cleanup 
     if os.path.exists("test_run"):

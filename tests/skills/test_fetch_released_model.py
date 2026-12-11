@@ -22,7 +22,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "skills" / "_shared" / "scri
 sys.path.insert(0, str(SCRIPTS_DIR))
 frm = importlib.import_module("fetch_released_model")
 
-CKPT = "kermt_contrastive_v2.0.pt"
+CKPT = "kermt_contrastive_v2.1.pt"
 VOCAB = [
     "pretrain_atom_vocab.json",
     "pretrain_bond_vocab.json",
@@ -47,7 +47,7 @@ def test_reuse_complete_bundle_no_download(tmp_path, monkeypatch):
 
     res = frm.fetch(
         out=tmp_path,
-        repo_id="nvidia/NV-KERMT-70M-v2",
+        repo_id="nvidia/NV-KERMT-70M-v2-1",
         revision="abc",
         ckpt_name=CKPT,
         vocab_files=VOCAB,
@@ -62,7 +62,7 @@ def test_reuse_complete_bundle_no_download(tmp_path, monkeypatch):
 def test_download_populates_bundle(tmp_path, monkeypatch):
     """When the bundle is absent, snapshot_download is called and its output
     is validated and reported (reused: false)."""
-    out = tmp_path / "NV-KERMT-70M-v2"
+    out = tmp_path / "NV-KERMT-70M-v2-1"
     called = {}
 
     def _fake(repo_id, revision, local_dir):
@@ -74,14 +74,14 @@ def test_download_populates_bundle(tmp_path, monkeypatch):
 
     res = frm.fetch(
         out=out,
-        repo_id="nvidia/NV-KERMT-70M-v2",
+        repo_id="nvidia/NV-KERMT-70M-v2-1",
         revision="deadbeef",
         ckpt_name=CKPT,
         vocab_files=VOCAB,
     )
     assert res["ok"] is True
     assert res["reused"] is False
-    assert called == {"repo_id": "nvidia/NV-KERMT-70M-v2", "revision": "deadbeef"}
+    assert called == {"repo_id": "nvidia/NV-KERMT-70M-v2-1", "revision": "deadbeef"}
     assert res["ckpt_bytes"] == 1  # the fake wrote 1 byte
 
 
@@ -133,7 +133,7 @@ def test_cli_reuse_path_via_subprocess(tmp_path, run_agent_script):
     assert payload["ok"] is True
     assert payload["reused"] is True
     # config-derived defaults flowed through
-    assert payload["repo_id"] == "nvidia/NV-KERMT-70M-v2"
+    assert payload["repo_id"] == "nvidia/NV-KERMT-70M-v2-1"
     assert payload["ckpt_name"] == CKPT
 
 
@@ -142,7 +142,7 @@ def test_config_pin_matches_expected():
     cfg = json.loads(
         (SCRIPTS_DIR.parent / "config" / "released_model.json").read_text()
     )
-    assert cfg["repo_id"] == "nvidia/NV-KERMT-70M-v2"
+    assert cfg["repo_id"] == "nvidia/NV-KERMT-70M-v2-1"
     assert cfg["ckpt_name"] == CKPT
     assert set(cfg["vocab_files"]) == set(VOCAB)
     assert len(cfg["revision"]) == 40  # pinned to a full commit sha

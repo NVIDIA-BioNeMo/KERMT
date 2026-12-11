@@ -23,7 +23,7 @@ is overridable on the CLI.
 
 Idempotent: if the bundle is already complete in `--out` (ckpt + all vocab
 files present), nothing is downloaded and `reused: true` is reported — so a
-re-invocation never re-fetches the 282 MB checkpoint.
+re-invocation never re-fetches the 283 MB checkpoint.
 
 Authentication: the repo is public (no token needed). If `HF_TOKEN` is set in
 the environment (forwarded into the container by `kermt_container.sh`),

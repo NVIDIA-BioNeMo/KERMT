@@ -1,21 +1,40 @@
+# Dependency manifest for nSpect / Black Duck source scanning.
+#
+# environment.yml (conda) is the authoritative environment definition used by the
+# README and the Dockerfile. nSpect's automated scan cannot parse conda projects,
+# so this Pipfile + Pipfile.lock mirror it in a format nSpect can read. They are NOT
+# used to build or run KERMT. Keep this file in sync with environment.yml.
+#
+# Known differences from environment.yml (conda-forge vs PyPI):
+#   - cuik_molmaker >=0.3 (conda-forge) is not on PyPI (latest 0.2), so it is omitted
+#     here. It is an NVIDIA-authored package and is registered separately in nSpect.
+#   - descriptastorus 2.7.0.4 (conda-forge) is not on PyPI; 2.7.0.5 is the nearest.
+#   - torch is the PyPI wheel; environment.yml uses conda-forge pytorch-gpu 2.15.0.
 [[source]]
 url = "https://pypi.org/simple"
 verify_ssl = true
 name = "pypi"
 
 [packages]
-descriptastorus = "==2.7.0"
-huggingface-hub = "==0.36.2"
-optuna = "==4.9.0"
-pip = "==26.1.2"
-protobuf = "==6.33.5"
-pytest = "==9.0.3"
+torch = "==2.15.0"
 rdkit = "==2025.9.1"
-scikit-learn = "==1.9.0"
-setuptools = "==81.0.0"
-tensorboard = "==2.20.0"
-torch = "==2.9.1"
-wandb = "==0.26.1"
+descriptastorus = "==2.7.0.5"
+six = "*"
+numpy = "*"
+pandas = "*"
+scipy = "*"
+tqdm = "*"
+psutil = "*"
+optuna = "*"
+scikit-learn = "*"
+matplotlib = "*"
+tensorboard = "*"
+wandb = "*"
+huggingface-hub = "*"
+setuptools = ">=80.0.0,<82.0.0"
+protobuf = ">=5.29.6"
+pytest = "*"
+pyyaml = "*"
 
 [dev-packages]
 

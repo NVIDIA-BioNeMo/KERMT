@@ -1,18 +1,3 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-# http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 # MIT License
 
 # Copyright (c) 2021 Tencent AI Lab.  All rights reserved.
@@ -34,10 +19,25 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
+
+# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#
+# The following notice applies to NVIDIA-authored modifications only.
+# Existing third-party attribution and license notices remain applicable.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use the NVIDIA modifications except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, the NVIDIA
+# modifications are distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
 """
 The predict function using the finetuned model to make the prediction. .
 """
-import copy
 from argparse import Namespace
 from typing import List
 
@@ -76,22 +76,16 @@ def predict(model: nn.Module,
     """
     # debug = logger.debug if logger is not None else print
     model.eval()
-    # Evaluation must not apply bond dropout, but do NOT mutate the shared args:
-    # training and eval reuse one args instance and graphs are rebuilt every epoch
-    # (caching is off by default), so setting args.bond_drop_rate = 0 here would
-    # permanently disable bond dropout for all later training epochs -- and under
-    # DDP, where only rank 0 evaluates, desync augmentation across ranks. Use a
-    # shallow copy so the override is local to this call. See issue #22.
-    args_copy = copy.copy(args)
-    args_copy.bond_drop_rate = 0
+    args.bond_drop_rate = 0
     preds = []
 
     # num_iters, iter_step = len(data), batch_size
-    num_tasks = args_copy.num_tasks
+    num_tasks = args.num_tasks
     loss_sum = np.zeros(num_tasks, dtype=np.float32)
     iter_count = 0
 
-    mol_collator = MolCollator(args=args_copy, shared_dict=shared_dict)
+    mol_collator = MolCollator(shared_dict={}, args=args)
+
     # mol_dataset = MoleculeDataset(data)
 
     num_workers = 0
@@ -107,12 +101,12 @@ def predict(model: nn.Module,
         with torch.no_grad():
             batch_preds = model(batch, features_batch)
             iter_count += 1
-            if args_copy.fingerprint:
+            if args.fingerprint:
                 preds.extend(batch_preds.data.cpu().numpy())
                 continue
 
             if loss_func is not None:
-                if args_copy.dataset_type == 'classification':
+                if args.dataset_type == 'classification':
                     # In eval the model already applies sigmoid to classification
                     # outputs, so batch_preds are probabilities. loss_func is
                     # BCEWithLogitsLoss, which would sigmoid a second time. Score
@@ -165,14 +159,13 @@ def make_predictions(args: Namespace, newest_train_args=None, smiles: List[str] 
             if not hasattr(args, key):
                 setattr(args, key, value)
 
-
     # deal with multiprocess problem
     args.debug = True
 
     logger = create_logger('predict', quiet=False)
     print('Loading data')
     # Use task_names from checkpoint for blinded test data (no target columns)
-    args.task_names = train_args.task_names if hasattr(train_args, 'task_names') else get_task_names(args.data_path)
+    args.task_names = train_args.task_names if hasattr(train_args, 'task_names') else get_task_names(args.data_path, args.use_compound_names)
     if smiles is not None:
         test_data = get_data_from_smiles(smiles=smiles, skip_invalid_smiles=False)
     else:
@@ -210,8 +203,8 @@ def make_predictions(args: Namespace, newest_train_args=None, smiles: List[str] 
     # utils.filter_invalid_smiles.)
     valid_indices = []
     for i in range(len(test_data)):
-        smi = test_data[i].smiles
-        mol = Chem.MolFromSmiles(smi) if smi else None
+        s = test_data[i].smiles
+        mol = Chem.MolFromSmiles(s) if s else None
         if mol is not None and mol.GetNumHeavyAtoms() > 0:
             valid_indices.append(i)
     full_data = test_data
@@ -219,10 +212,11 @@ def make_predictions(args: Namespace, newest_train_args=None, smiles: List[str] 
     for i in valid_indices:
         test_data_list.append(test_data[i])
     test_data = MoleculeDataset(test_data_list)
+    args.valid_indices = valid_indices
 
     # Edge case if empty list of smiles is provided
     if len(test_data) == 0:
-        return [None] * len(full_data)
+        return [None] * len(full_data), full_data.smiles()
 
     print(f'Test size = {len(test_data):,}')
 
@@ -266,7 +260,6 @@ def make_predictions(args: Namespace, newest_train_args=None, smiles: List[str] 
     assert len(test_data) == len(avg_preds)
 
     # Put Nones for invalid smiles
-    args.valid_indices = valid_indices
     avg_preds = np.array(avg_preds)
     test_smiles = full_data.smiles()
     return avg_preds, test_smiles
@@ -281,10 +274,13 @@ def write_prediction(avg_preds, test_smiles, args):
     """
     if args.dataset_type == 'multiclass':
         avg_preds = np.argmax(avg_preds, -1)
+
     full_preds = [[None]] * len(test_smiles)
     for i, si in enumerate(args.valid_indices):
         full_preds[si] = avg_preds[i]
-    result = pd.DataFrame(data=full_preds, index=test_smiles, columns=args.task_names)
+
+    index = pd.Index(test_smiles, name="smiles")
+    result = pd.DataFrame(data=full_preds, index=index, columns=args.task_names)
     result.to_csv(args.output_path)
     print(f'Saving predictions to {args.output_path}')
 
@@ -295,7 +291,8 @@ def evaluate_predictions(preds: List[List[float]],
                          num_tasks: int,
                          metric_func,
                          dataset_type: str,
-                         logger = None) -> List[float]:
+                         logger = None,
+                         bounds = None) -> List[float]:
     """
     Evaluates predictions using a metric function and filtering out invalid targets.
 
@@ -320,11 +317,18 @@ def evaluate_predictions(preds: List[List[float]],
     # valid_preds and valid_targets have shape (num_tasks, data_size)
     valid_preds = [[] for _ in range(num_tasks)]
     valid_targets = [[] for _ in range(num_tasks)]
+    # Bounds are filtered by the SAME mask as targets, so they stay index-aligned per task.
+    needs_bounds = getattr(metric_func, 'needs_bounds', False)
+    valid_lower = [[] for _ in range(num_tasks)]
+    valid_upper = [[] for _ in range(num_tasks)]
     for i in range(num_tasks):
         for j in range(len(preds)):
             if targets[j][i] is not None:  # Skip those without targets
                 valid_preds[i].append(preds[j][i])
                 valid_targets[i].append(targets[j][i])
+                if needs_bounds and bounds is not None:
+                    valid_lower[i].append(bounds[j][i][0])
+                    valid_upper[i].append(bounds[j][i][1])
 
     # Compute metric
     results = []
@@ -344,15 +348,28 @@ def evaluate_predictions(preds: List[List[float]],
                 continue
 
         if len(valid_targets[i]) == 0:
-            # Append nan (like the all-0/1 branch above) instead of skipping, so
-            # results stays aligned per-task; a bare `continue` would shift every
-            # later task's metric down one index.
+            # APPEND, do not skip. Callers index this list positionally --
+            # zip(args.task_names, results) and --metric_tasks both assume one entry per task --
+            # so dropping one silently shifts every later task onto the wrong name, and can make
+            # selected_mean index past the end. Every other branch here already appends NaN.
             results.append(float('nan'))
             continue
 
-        results.append(metric_func(valid_targets[i], valid_preds[i]))
+        if needs_bounds:
+            if bounds is None:
+                # Not an error: only the validation set drives selection and it is checked at
+                # startup. Other splits legitimately lack intervals -- a blinded test set
+                # ships neither labels nor bounds -- so score NaN rather than abort a run that
+                # has already trained.
+                results.append(float('nan'))
+                continue
+            results.append(metric_func(valid_targets[i], valid_preds[i],
+                                       valid_lower[i], valid_upper[i]))
+        else:
+            results.append(metric_func(valid_targets[i], valid_preds[i]))
 
     return results
+
 
 
 def evaluate(model: nn.Module,
@@ -365,7 +382,8 @@ def evaluate(model: nn.Module,
              args: Namespace,
              shared_dict,
              scaler: StandardScaler = None,
-             logger = None) -> List[float]:
+             logger = None,
+             extra_metrics: dict = None) -> List[float]:
     """
     Evaluates an ensemble of models on a dataset.
 
@@ -396,13 +414,27 @@ def evaluate(model: nn.Module,
 
 
 
+    bounds = data.bounds() if hasattr(data, 'bounds') else None
     results = evaluate_predictions(
         preds=preds,
         targets=targets,
+        bounds=bounds,
         num_tasks=num_tasks,
         metric_func=metric_func,
         dataset_type=dataset_type,
         logger=logger
     )
 
-    return results, loss_avg
+    # Extra metrics are REPORTED ONLY -- they never touch checkpoint selection, which stays on
+    # metric_func. Scored off the predictions already computed above, so the cost is arithmetic
+    # on a few hundred rows rather than another forward pass.
+    extras = {}
+    for name, func in (extra_metrics or {}).items():
+        try:
+            extras[name] = evaluate_predictions(
+                preds=preds, targets=targets, bounds=bounds, num_tasks=num_tasks,
+                metric_func=func, dataset_type=dataset_type, logger=logger)
+        except Exception:
+            extras[name] = [float('nan')] * num_tasks
+
+    return results, loss_avg, extras

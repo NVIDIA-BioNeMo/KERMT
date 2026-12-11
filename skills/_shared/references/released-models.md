@@ -5,11 +5,16 @@ containing the ckpt itself plus its vocab files:
 
 ```
 <released_model>/
-├── last_checkpoint.pt
-├── pretrain_atom_vocab.{json,pkl}    # either extension; pkl in current releases
-├── pretrain_bond_vocab.{json,pkl}    # either extension; pkl in current releases
+├── <ckpt>.pt                         # kermt_contrastive_v2.1.pt in NV-KERMT-70M-v2-1
+├── pretrain_atom_vocab.{json,pkl}    # either extension; json in NV-KERMT-70M-v2-1
+├── pretrain_bond_vocab.{json,pkl}    # either extension; json in NV-KERMT-70M-v2-1
 └── pretrain_smiles_vocab.pkl         # only for cmim / hybrid ckpts (pickle-only)
 ```
+
+The current release is `nvidia/NV-KERMT-70M-v2-1` (Hugging Face; also on NGC as
+`kermt-contrastive` version `2.1`). Its repo id, pinned revision and file names
+are in `config/released_model.json`. Use the v2.1 vocab files with the v2.1
+weights: the vocab sizes changed from v2.0.
 
 If you're upgrading a grover_base ckpt to hybrid with
 `kermt-add-cmim-pretrain`, the

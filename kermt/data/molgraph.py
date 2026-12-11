@@ -1,21 +1,7 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-# http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 # MIT License
 
 # Copyright (c) 2021 Tencent AI Lab.  All rights reserved.
+# Copyright (c) 2020 Wengong Jin, Kyle Swanson, Kevin Yang, Regina Barzilay, Tommi Jaakkola
 
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
@@ -34,6 +20,22 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
+
+# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#
+# The following notice applies to NVIDIA-authored modifications only.
+# Existing third-party attribution and license notices remain applicable.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use the NVIDIA modifications except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, the NVIDIA
+# modifications are distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
 """
 The data structure of Molecules.
 This implementation is adapted from
@@ -53,12 +55,6 @@ import torch
 from cuik_molmaker.mol_features import MoleculeFeaturizer
 from descriptastorus.descriptors import rdDescriptors, rdNormalizedDescriptors
 from kermt.util.features import FeatureRange, get_feature_range
-from kermt.util._cuik_compat import (
-    atom_onehot_feature_names_to_tensor,
-    atom_float_feature_names_to_tensor,
-    bond_feature_names_to_tensor,
-    to_float_tensor,
-)
 
 # Atom feature sizes
 MAX_ATOMIC_NUM = 100
@@ -78,6 +74,18 @@ ATOM_FEATURES = {
         Chem.rdchem.HybridizationType.SP3D2
     ],
 }
+
+# These SMARTS patterns never change, so compile them once at import time instead of
+# once per MolGraph instance (i.e. per molecule, every batch) -- same Mol objects, just
+# built once and reused for every GetSubstructMatches() call below.
+_HYDROGEN_DONOR_SMARTS = Chem.MolFromSmarts("[$([N;!H0;v3,v4&+1]),$([O,S;H1;+0]),n&H1&+0]")
+_HYDROGEN_ACCEPTOR_SMARTS = Chem.MolFromSmarts(
+    "[$([O,S;H1;v2;!$(*-*=[O,N,P,S])]),$([O,S;H0;v2]),$([O,S;-]),$([N;v3;!$(N-*=[O,N,P,S])]),"
+    "n&H0&+0,$([o,s;+0;!$([o,s]:n);!$([o,s]:c:n)])]")
+_ACIDIC_SMARTS = Chem.MolFromSmarts("[$([C,S](=[O,S,P])-[O;H1,-1])]")
+_BASIC_SMARTS = Chem.MolFromSmarts(
+    "[#7;+,$([N;H2&+0][$([C,a]);!$([C,a](=O))]),$([N;H1&+0]([$([C,a]);!$([C,a](=O))])[$([C,a]);"
+    "!$([C,a](=O))]),$([N;H0&+0]([C;!$(C(=O))])([C;!$(C(=O))])[C;!$(C(=O))])]")
 
 # len(choices) + 1 to include room for uncommon values; + 2 at end for IsAromatic and mass
 ATOM_FDIM = sum(len(choices) + 1 for choices in ATOM_FEATURES.values()) + 2
@@ -115,7 +123,13 @@ def onek_encoding_unk(value: int, choices: List[int]) -> List[int]:
     if min(choices) < 0:
         index = value
     else:
-        index = choices.index(value) if value in choices else -1
+        # Single scan instead of a `value in choices` membership check followed by a
+        # second `.index()` scan over the same list -- same result (index, or -1 for
+        # "not found" -> the last, "unknown" slot), half the list traversal.
+        try:
+            index = choices.index(value)
+        except ValueError:
+            index = -1
     encoding[index] = 1
 
     return encoding
@@ -138,12 +152,15 @@ class MolGraph:
     - b2revb: A mapping from a bond index to the index of the reverse bond.
     """
 
-    def __init__(self, smiles: str,  args: Namespace = None):
+    def __init__(self, smiles: str,  args: Namespace = None, mol=None):
         """
         Computes the graph structure and featurization of a molecule.
 
         :param smiles: A smiles string.
         :param args: Arguments.
+        :param mol: An already-parsed RDKit Mol for ``smiles`` (optional). Skips the
+        redundant re-parse when the caller (e.g. the vocab-mask helpers in
+        kermtdataset.py) already parsed the same SMILES this batch.
         """
         self.smiles = smiles
         self.args = args
@@ -161,7 +178,7 @@ class MolGraph:
         self.compute_atom_bond_features = not args.use_cuikmolmaker_featurization
 
         # Convert smiles to molecule
-        mol = Chem.MolFromSmiles(smiles)
+        mol = mol if mol is not None else Chem.MolFromSmiles(smiles)
 
         # Check if SMILES is valid
         if mol is None:
@@ -172,14 +189,10 @@ class MolGraph:
         self.n_rdkit_bonds = mol.GetNumBonds() # number of bonds in rdkit molecule (without considering bond drop rate)
 
         if self.compute_atom_bond_features:
-            self.hydrogen_donor = Chem.MolFromSmarts("[$([N;!H0;v3,v4&+1]),$([O,S;H1;+0]),n&H1&+0]")
-            self.hydrogen_acceptor = Chem.MolFromSmarts(
-                "[$([O,S;H1;v2;!$(*-*=[O,N,P,S])]),$([O,S;H0;v2]),$([O,S;-]),$([N;v3;!$(N-*=[O,N,P,S])]),"
-                "n&H0&+0,$([o,s;+0;!$([o,s]:n);!$([o,s]:c:n)])]")
-            self.acidic = Chem.MolFromSmarts("[$([C,S](=[O,S,P])-[O;H1,-1])]")
-            self.basic = Chem.MolFromSmarts(
-                "[#7;+,$([N;H2&+0][$([C,a]);!$([C,a](=O))]),$([N;H1&+0]([$([C,a]);!$([C,a](=O))])[$([C,a]);"
-                "!$([C,a](=O))]),$([N;H0&+0]([C;!$(C(=O))])([C;!$(C(=O))])[C;!$(C(=O))])]")
+            self.hydrogen_donor = _HYDROGEN_DONOR_SMARTS
+            self.hydrogen_acceptor = _HYDROGEN_ACCEPTOR_SMARTS
+            self.acidic = _ACIDIC_SMARTS
+            self.basic = _BASIC_SMARTS
 
             self.hydrogen_donor_match = sum(mol.GetSubstructMatches(self.hydrogen_donor), ())
             self.hydrogen_acceptor_match = sum(mol.GetSubstructMatches(self.hydrogen_acceptor), ())
@@ -190,7 +203,10 @@ class MolGraph:
             # Get atom features
             for _, atom in enumerate(mol.GetAtoms()):
                 self.f_atoms.append(self.atom_features(atom))
-            self.f_atoms = [self.f_atoms[i] for i in range(self.n_atoms)]
+            # mol.GetAtoms() yields exactly self.n_atoms atoms in index order, so the loop
+            # above already leaves self.f_atoms as a length-n_atoms list in that same order --
+            # the list comprehension that used to sit here just rebuilt an identical copy of
+            # the same list via indexing.
 
 
         for _ in range(self.n_atoms):
@@ -388,7 +404,16 @@ class BatchMolGraph:
             # 6. Concatenate atom features and bond features to get final bond features
             self.f_bonds = torch.cat([prepared_atom_feats_scattered, prepared_bond_feats_scattered2], dim=1)
 
-        self.a2b = torch.LongTensor([a2b[a] + [0] * (self.max_num_bonds - len(a2b[a])) for a in range(self.n_atoms)])
+        # Same padded result as building `a2b[a] + [0]*pad` per atom then wrapping in
+        # torch.LongTensor (verified byte-identical), without the repeated Python list
+        # concatenation/copy for every atom -- a zero-filled array plus one slice-assign
+        # per atom.
+        a2b_padded = np.zeros((self.n_atoms, self.max_num_bonds), dtype=np.int64)
+        for a in range(self.n_atoms):
+            bonds = a2b[a]
+            if bonds:
+                a2b_padded[a, :len(bonds)] = bonds
+        self.a2b = torch.from_numpy(a2b_padded)
         self.b2a = torch.LongTensor(b2a)
         self.b2revb = torch.LongTensor(b2revb)
         self.b2b = None  # try to avoid computing b2b b/c O(n_atoms^3)
@@ -446,13 +471,16 @@ class BatchMolGraph:
 
 
 def mol2graph(smiles_batch: List[str], shared_dict,
-              args: Namespace, set_seed: bool = False, cmm_feature_range: dict[str, FeatureRange] = None, cmm_tensors: dict[str, torch.Tensor] = None) -> BatchMolGraph:
+              args: Namespace, set_seed: bool = False, cmm_feature_range: dict[str, FeatureRange] = None, cmm_tensors: dict[str, np.ndarray] = None, mols: List = None) -> BatchMolGraph:
     """
     Converts a list of SMILES strings to a BatchMolGraph containing the batch of molecular graphs.
 
     :param smiles_batch: A list of SMILES strings.
     :param args: Arguments.
     :param set_seed: Whether to set the seed or not.
+    :param mols: Optional list of already-parsed RDKit Mols, one per entry in
+    ``smiles_batch``, aligned by position. Skips MolGraph's own re-parse of a SMILES
+    the caller already parsed this batch (e.g. for vocab-mask generation).
     :return: A BatchMolGraph containing the combined molecular graph for the molecules
     """
     if args.use_cuikmolmaker_featurization:
@@ -471,12 +499,22 @@ def mol2graph(smiles_batch: List[str], shared_dict,
             raise ValueError(f"Seed is not set in args: {args=}")
 
     mol_graphs = []
-    for smiles in smiles_batch:
+    for i, smiles in enumerate(smiles_batch):
         if smiles in shared_dict:
             mol_graph = shared_dict[smiles]
         else:
-            mol_graph = MolGraph(smiles, args=args)
-            if not args.no_cache:
+            mol_graph = MolGraph(smiles, args=args, mol=mols[i] if mols is not None else None)
+            # --cache (opt-in, default off) is the live switch, and the bond_drop_rate
+            # guard is load-bearing: caching a MolGraph while bond dropout is on would
+            # freeze one dropout realisation per molecule for the whole run, silently.
+            # At bond_drop_rate == 0 mol2graph draws no RNG, so the cache is a pure
+            # memoisation and cannot move a number. This replaced `not args.no_cache`,
+            # which could never be True: --no_cache was declared store_true with
+            # default=True, so caching was unconditionally dead. That flag is gone --
+            # nothing read it and no script passed it -- but several helpers and test
+            # fixtures still set no_cache=True on a Namespace; they get cache-off here
+            # via the getattr default, which is the behaviour they always had.
+            if getattr(args, 'cache', False) and args.bond_drop_rate == 0:
                 shared_dict[smiles] = mol_graph
         mol_graphs.append(mol_graph)
 
@@ -489,8 +527,8 @@ def mol2graph(smiles_batch: List[str], shared_dict,
         add_h, offset_carbon, duplicate_edges, add_self_loop = False, False, True, False
         batch_feats = cuik_molmaker.batch_mol_featurizer(smiles_batch, atom_props_onehot_array, atom_props_float_array, bond_props_array, add_h, offset_carbon, duplicate_edges, add_self_loop)
         atom_feats_cmm, bond_feats_cmm, _, _, _ = batch_feats
-        atom_feats_cmm = to_float_tensor(atom_feats_cmm)
-        bond_feats_cmm = to_float_tensor(bond_feats_cmm)
+        atom_feats_cmm = torch.from_numpy(atom_feats_cmm).float()
+        bond_feats_cmm = torch.from_numpy(bond_feats_cmm).float()
 
         # For atomic features, cuik-molmaker always returns one-hot encoded features first followed by float features
         # We need to rearrange the features to match the order of the features expected by KERMT model
@@ -514,6 +552,20 @@ def mol2graph(smiles_batch: List[str], shared_dict,
         bond_feats_cmm = None
 
     return BatchMolGraph(mol_graphs, args, prepared_atom_feats=atom_feats_cmm, prepared_bond_feats=bond_feats_cmm)
+
+
+def zero_nonfinite(rows) -> List[np.ndarray]:
+    """Descriptor rows computed on the fly, with NaN/inf set to 0.
+
+    MoleculeDatapoint zeroes NaN in precomputed (.npz) features when the data is loaded;
+    the on-the-fly paths (cuik-molmaker, descriptastorus) bypass it. RDKit 2D descriptors
+    are NaN for some molecules, and one NaN row turns the loss, then every weight, into NaN.
+    """
+    out = []
+    for r in rows:
+        r = np.asarray(r)
+        out.append(np.where(np.isfinite(r), r, 0).astype(r.dtype, copy=False))
+    return out
 
 
 class MolCollator(object):
@@ -547,18 +599,22 @@ class MolCollator(object):
                                 "ring-size",
                                 ]
 
-            self.cmm_feature_arrays["atom_onehot"] = atom_onehot_feature_names_to_tensor(atom_onehot_props)
+            self.cmm_feature_arrays["atom_onehot"] = cuik_molmaker.atom_onehot_feature_names_to_array(atom_onehot_props)
             atom_float_props = ["aromatic", "mass",
                                 "hydrogen-bond-acceptor",
                                     "hydrogen-bond-donor",
                                     "acidic", "basic"
                                     ]
-            self.cmm_feature_arrays["atom_float"] = atom_float_feature_names_to_tensor(atom_float_props)
+            self.cmm_feature_arrays["atom_float"] = cuik_molmaker.atom_float_feature_names_to_array(atom_float_props)
             bond_props = ["is-null", "bond-type-onehot", "conjugated", "in-ring", "stereo"]
-            self.cmm_feature_arrays["bond"] = bond_feature_names_to_tensor(bond_props)
+            self.cmm_feature_arrays["bond"] = cuik_molmaker.bond_feature_names_to_array(bond_props)
 
             # Get feature ranges for cuik-molmaker
             self.cmm_feature_range = get_feature_range(atom_onehot_props, atom_float_props)
+
+        # SMILES -> rdkit2d descriptor row, deterministic per molecule so a repeat
+        # (e.g. next epoch) skips recomputation.
+        self.feature_cache = {}
 
     def __call__(self, batch):
         smiles_batch = [d.smiles for d in batch]
@@ -571,12 +627,14 @@ class MolCollator(object):
             features_batch = [d.features for d in batch]
         elif "rdkit_2d_normalized_onthefly" in batch[0].features_generator:
             generator = rdNormalizedDescriptors.RDKit2DNormalized()
-            features_batch = []
-            for smiles in smiles_batch:
-                features = generator.process(smiles)[1:]
-                features_batch.append(features)
+            features_batch = zero_nonfinite(generator.process(s)[1:] for s in smiles_batch)
         elif "rdkit_2d_normalized_cuik_molmaker" in batch[0].features_generator:
-            features_batch = self.rdkit2d_featurizer.featurize(smiles_batch)
+            missing = [s for s in smiles_batch if s not in self.feature_cache]
+            if missing:
+                computed = self.rdkit2d_featurizer.featurize(missing)
+                for s, feat in zip(missing, computed):
+                    self.feature_cache[s] = feat
+            features_batch = zero_nonfinite(self.feature_cache[s] for s in smiles_batch)
         else:
             features_batch = [d.features for d in batch]
 

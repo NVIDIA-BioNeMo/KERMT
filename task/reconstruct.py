@@ -1,4 +1,7 @@
 #!/usr/bin/env python
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """
 SMILES reconstruction and generation from pretrained GROVER+CMIM model.
 
@@ -93,6 +96,9 @@ def load_cmim_checkpoint(
 
     # Ensure required args are set
     args.cuda = device == "cuda"
+    # This script featurizes with RDKit. A checkpoint trained with cuik-molmaker featurization would
+    # make mol2graph expect cuik inputs; both featurizers produce identical features.
+    args.use_cuikmolmaker_featurization = False
 
     # Build encoder
     kermt_embedding = KERMTEmbedding(args)

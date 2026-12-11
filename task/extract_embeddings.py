@@ -1,4 +1,7 @@
 #!/usr/bin/env python
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """
 Extract molecular embeddings from pretrained GROVER/KERMT model checkpoints.
 
@@ -66,6 +69,7 @@ RDLogger.logger().setLevel(RDLogger.CRITICAL)
 from kermt.data.molgraph import mol2graph
 from kermt.model.models import KERMTEmbedding
 from kermt.model.layers import Readout
+from kermt.util.utils import get_legacy_arch_defaults
 from collections import OrderedDict
 from torch import nn
 
@@ -120,7 +124,12 @@ def load_encoder_from_checkpoint(
     loaded_state_dict = OrderedDict([
         (k.replace("latent_dist.", ""), v) for k, v in loaded_state_dict.items()
     ])
-    
+
+    # Detect a learnable output-bias (embedding centering) baked into the checkpoint.
+    # If present, we must build the encoder with center_embeddings=True so the bias
+    # parameters exist to load; they are then applied on the readouts below.
+    has_output_bias = any(k.startswith("kermt.output_bias.") for k in loaded_state_dict.keys())
+
     # === Set default args for KERMTEmbedding (if missing from old checkpoints) ===
     # These are the args required by KERMTEmbedding.__init__ and mol2graph
     encoder_defaults = {
@@ -154,8 +163,18 @@ def load_encoder_from_checkpoint(
         'use_cuikmolmaker_featurization': False,  # Not used in launch scripts
         'bond_drop_rate': 0.0,
         'no_cache': True,
+
+        # Embedding centering (learnable output bias); overridden below from the checkpoint.
+        'center_embeddings': False,
+
+        # Opt-in encoder corrections. These change no parameter shape, so a checkpoint
+        # trained with one setting would load cleanly under another and silently produce
+        # different embeddings. `args` here IS the checkpoint's saved Namespace, so the
+        # loop below only fills these in when the checkpoint predates the flag -- at which
+        # point the legacy value is exactly what it was trained with.
+        **get_legacy_arch_defaults(),
     }
-    
+
     for key, value in encoder_defaults.items():
         if not hasattr(args, key):
             setattr(args, key, value)
@@ -164,7 +183,15 @@ def load_encoder_from_checkpoint(
     # Force embedding_output_type to 'both' for full embedding extraction
     args.embedding_output_type = 'both'
     args.cuda = device == "cuda"
-    
+    # This script featurizes with RDKit. A checkpoint trained with cuik-molmaker featurization would
+    # make mol2graph expect cuik inputs; both featurizers produce identical features.
+    args.use_cuikmolmaker_featurization = False
+    # Build the output-bias params iff the checkpoint has them, so they load and get applied.
+    args.center_embeddings = has_output_bias
+    if has_output_bias:
+        print("  Detected learnable output-bias (center_embeddings) in checkpoint; "
+              "embeddings will be centered.")
+
     # === Build encoder ===
     encoder = KERMTEmbedding(args)
     
@@ -467,6 +494,16 @@ def extract_embeddings_batch(
             mol_embeddings["bond_from_bond"] = readout(
                 encoder_output["bond_from_bond"], b_scope
             )
+
+        # Apply the learnable per-readout output bias (embedding centering) if the checkpoint
+        # carries one. This is the ONLY place the bias is applied -- it centers the extracted
+        # embedding (bias ~= -mean, learned during pretraining). No-op for older checkpoints.
+        output_bias = getattr(encoder, "output_bias", None)
+        if output_bias is not None:
+            for etype in ("atom_from_atom", "atom_from_bond", "bond_from_atom", "bond_from_bond"):
+                if (etype in mol_embeddings and mol_embeddings[etype] is not None
+                        and etype in output_bias):
+                    mol_embeddings[etype] = mol_embeddings[etype] + output_bias[etype]
 
         # Optional: run the trained projection layer (cMIM/Hybrid only) on the
         # SAME encoder forward pass and accumulate into mol_embeddings["projected"].

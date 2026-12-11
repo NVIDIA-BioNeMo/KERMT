@@ -1,3 +1,43 @@
+# Third-party portions originate from GROVER (Tencent AI Lab) and Chemprop.
+# MIT License
+#
+# Copyright (c) 2021 Tencent AI Lab.  All rights reserved.
+# Copyright (c) 2020 Wengong Jin, Kyle Swanson, Kevin Yang, Regina Barzilay, Tommi Jaakkola
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#
+# The following notice applies to NVIDIA-authored modifications only.
+# Existing third-party attribution and license notices remain applicable.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use the NVIDIA modifications except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, the NVIDIA
+# modifications are distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
+
 """
 The learning rate scheduler.
 This implementation is adapted from
@@ -66,6 +106,15 @@ class NoamLR(_LRScheduler):
         self.lr = [init_lr] * self.num_lrs
         self.warmup_steps = (self.warmup_epochs * self.steps_per_epoch).astype(int)
         self.total_steps = self.total_epochs * self.steps_per_epoch
+        # warmup_epochs=0 makes warmup_steps 0 and this a division by zero. The result is a nan
+        # that is never READ -- step() starts at current_step 1 and takes the exponential branch
+        # immediately -- but a silent nan in a scheduler is not something to leave lying around,
+        # and "no warmup" is already expressible as init_lr == max_lr, which makes the ramp flat.
+        if np.any(self.warmup_steps <= 0):
+            raise ValueError(
+                'warmup_epochs must be > 0 (it scales steps_per_epoch, so 0 divides by zero). '
+                'For no warmup set --init_lr equal to --max_lr, which makes the ramp flat.'
+            )
         self.linear_increment = (self.max_lr - self.init_lr) / self.warmup_steps
 
         self.exponential_gamma = (self.final_lr / self.max_lr) ** (1 / (self.total_steps - self.warmup_steps))

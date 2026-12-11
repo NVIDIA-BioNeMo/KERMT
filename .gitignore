@@ -141,10 +141,14 @@ dmypy.json
 # created pickles
 exampledata/finetune/*.npz
 
-# Local-only datasets and trained models (not intended for upstream)
-model/
-models/
+# Local-only datasets and trained models (not intended for upstream).
+# Anchored to the repo root: unanchored `model/` also matched the kermt/model/ PACKAGE,
+# so a newly added file there was silently uncommittable (`git add` refused it as ignored).
+/model/
+/models/
 tests/data/Biogen_for_grover/
 tests/data/ChEMBL_MT/
 tests/data/ZINC15_ChEMBL/
-tests/data/openadmet/
+
+# scratch trees from interactive main.py runs (they contain 600MB checkpoints)
+test_run/

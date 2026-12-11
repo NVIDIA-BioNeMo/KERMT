@@ -1,9 +1,50 @@
+# Third-party portions originate from GROVER (Tencent AI Lab) and Chemprop.
+# MIT License
+#
+# Copyright (c) 2021 Tencent AI Lab.  All rights reserved.
+# Copyright (c) 2020 Wengong Jin, Kyle Swanson, Kevin Yang, Regina Barzilay, Tommi Jaakkola
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#
+# The following notice applies to NVIDIA-authored modifications only.
+# Existing third-party attribution and license notices remain applicable.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use the NVIDIA modifications except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, the NVIDIA
+# modifications are distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
+
 """
 The molecule dataset for finetuning.
 This implementation is adapted from
 https://github.com/chemprop/chemprop/blob/master/chemprop/data/data.py
 """
 import random
+from abc import ABC, abstractmethod
 from argparse import Namespace
 from typing import Callable, List, Union
 
@@ -15,7 +56,38 @@ from kermt.data.molfeaturegenerator import get_features_generator
 from kermt.data.scaler import StandardScaler
 
 
-class MoleculeDatapoint:
+class BaseMoleculeDatapoint(ABC):
+    """Base class for molecule datapoints containing features and targets."""
+
+    # Declared on the BASE, not just on MoleculeDatapoint. BaseMoleculeDataset.bounds() reaches
+    # into self.data[0].bounds, and task/predict.py:evaluate() guards that call with
+    # hasattr(data, 'bounds') -- which tests the DATASET, where the method always exists.
+    bounds = None
+
+    def __init__(self):
+        self.targets = []
+        self.features_generator = None
+        self.args = None
+
+
+    def num_tasks(self) -> int:
+        """
+        Returns the number of prediction tasks.
+
+        :return: The number of tasks.
+        """
+        return len(self.targets)
+
+    def set_targets(self, targets: List[float]):
+        """
+        Sets the targets of a molecule.
+
+        :param targets: A list of floats containing the targets.
+        """
+        self.targets = targets
+
+
+class MoleculeDatapoint(BaseMoleculeDatapoint):
     """A MoleculeDatapoint contains a single molecule and its associated features and targets."""
 
     def __init__(self,
@@ -31,8 +103,7 @@ class MoleculeDatapoint:
         :param features: A numpy array containing additional features (ex. Morgan fingerprint).
         :param use_compound_names: Whether the data CSV includes the compound name on each line.
         """
-        self.features_generator = None
-        self.args = None
+        super().__init__()
         if args is not None:
             if hasattr(args, "features_generator"):
                 self.features_generator = args.features_generator
@@ -50,7 +121,6 @@ class MoleculeDatapoint:
             self.compound_name = None
 
         self.smiles = line[0]  # str
-
 
         # Generate additional features if given a generator
         if self.features_generator is not None:
@@ -74,6 +144,14 @@ class MoleculeDatapoint:
         # Create targets
         self.targets = [float(x) if x != '' else None for x in line[1:]]
 
+        # Optional per-task credible-interval bounds, shape (num_tasks, 2), used only by
+        # interval-aware metrics (st_rae) at evaluation time. Never a training signal.
+        self.bounds = None
+
+    def set_bounds(self, bounds: np.ndarray):
+        """Attach per-task (lower, upper) credible-interval bounds for this molecule."""
+        self.bounds = bounds
+
     def set_features(self, features: np.ndarray):
         """
         Sets the features of the molecule.
@@ -82,25 +160,96 @@ class MoleculeDatapoint:
         """
         self.features = features
 
+
+class BaseMoleculeDataset(Dataset):
+    """Base class for molecule datasets containing datapoints with features and targets."""
+
+    def __init__(self, data: List[BaseMoleculeDatapoint]):
+        """
+        Initializes a BaseMoleculeDataset.
+
+        :param data: A list of datapoints (BaseMoleculeDatapoint or subclass).
+        """
+        self.data = data
+        self.args = self.data[0].args if len(self.data) > 0 else None
+
+    def targets(self) -> List[List[float]]:
+        """
+        Returns the targets associated with each datapoint.
+
+        :return: A list of lists of floats containing the targets.
+        """
+        return [d.targets for d in self.data]
+
+    def bounds(self):
+        """Per-task (lower, upper) bounds for each molecule, or None if never loaded.
+
+        Parallel to targets(), so evaluation can filter both with the same mask.
+        """
+        if not self.data or self.data[0].bounds is None:
+            return None
+        return [d.bounds for d in self.data]
+
     def num_tasks(self) -> int:
         """
         Returns the number of prediction tasks.
 
         :return: The number of tasks.
         """
-        return len(self.targets)
+        if self.args.dataset_type == 'multiclass':
+            return int(max([i[0] for i in self.targets()])) + 1
+        else:
+            return self.data[0].num_tasks() if len(self.data) > 0 else None
 
-    def set_targets(self, targets: List[float]):
+    def shuffle(self, seed: int = None):
         """
-        Sets the targets of a molecule.
+        Shuffles the dataset.
 
-        :param targets: A list of floats containing the targets.
+        :param seed: Optional random seed.
         """
-        self.targets = targets
+        if seed is not None:
+            random.seed(seed)
+        random.shuffle(self.data)
+
+    def set_targets(self, targets: List[List[float]]):
+        """
+        Sets the targets for each datapoint in the dataset. Assumes the targets are aligned with the datapoints.
+
+        :param targets: A list of lists of floats containing targets for each datapoint. This must be the
+        same length as the underlying dataset.
+        """
+        assert len(self.data) == len(targets)
+        for i in range(len(self.data)):
+            self.data[i].set_targets(targets[i])
+
+    def sort(self, key: Callable):
+        """
+        Sorts the dataset using the provided key.
+
+        :param key: A function on a datapoint to determine the sorting order.
+        """
+        self.data.sort(key=key)
+
+    def __len__(self) -> int:
+        """
+        Returns the length of the dataset (i.e. the number of datapoints).
+
+        :return: The length of the dataset.
+        """
+        return len(self.data)
+
+    def __getitem__(self, idx) -> Union[BaseMoleculeDatapoint, List[BaseMoleculeDatapoint]]:
+        """
+        Gets one or more datapoints via an index or slice.
+
+        :param idx: An index (int) or a slice object.
+        :return: A datapoint if an int is provided or a list of datapoints if a slice is provided.
+        """
+        return self.data[idx]
 
 
-class MoleculeDataset(Dataset):
-    """A MoleculeDataset contains a list of molecules and their associated features and targets."""
+class MoleculeDataset(BaseMoleculeDataset):
+    """A MoleculeDataset contains a list of single molecules and their associated features and targets."""
 
     def __init__(self, data: List[MoleculeDatapoint]):
         """
@@ -108,8 +257,7 @@ class MoleculeDataset(Dataset):
 
         :param data: A list of MoleculeDatapoints.
         """
-        self.data = data
-        self.args = self.data[0].args if len(self.data) > 0 else None
+        super().__init__(data)
         self.scaler = None
 
     def compound_names(self) -> List[str]:
@@ -142,25 +290,6 @@ class MoleculeDataset(Dataset):
 
         return [d.features for d in self.data]
 
-    def targets(self) -> List[List[float]]:
-        """
-        Returns the targets associated with each molecule.
-
-        :return: A list of lists of floats containing the targets.
-        """
-        return [d.targets for d in self.data]
-
-    def num_tasks(self) -> int:
-        """
-        Returns the number of prediction tasks.
-
-        :return: The number of tasks.
-        """
-        if self.args.dataset_type == 'multiclass':
-            return int(max([i[0] for i in self.targets()])) + 1
-        else:
-            return self.data[0].num_tasks() if len(self.data) > 0 else None
-
     def features_size(self) -> int:
         """
         Returns the size of the features array associated with each molecule.
@@ -171,21 +300,11 @@ class MoleculeDataset(Dataset):
         if self.data[0].features_generator is not None:
             for fg in self.data[0].features_generator:
                 if fg.endswith('_onthefly') or fg.endswith('_cuik_molmaker'):
-                    onthefly_feature_size += 200 # Size of RDKit2DNormalized features.
+                    onthefly_feature_size += 200  # Size of RDKit2DNormalized features.
         else:
             onthefly_feature_size = 0
-        
-        return (len(self.data[0].features)+onthefly_feature_size) if len(self.data) > 0 and self.data[0].features is not None else 0
 
-    def shuffle(self, seed: int = None):
-        """
-        Shuffles the dataset.
-
-        :param seed: Optional random seed.
-        """
-        if seed is not None:
-            random.seed(seed)
-        random.shuffle(self.data)
+        return (len(self.data[0].features) + onthefly_feature_size) if len(self.data) > 0 and self.data[0].features is not None else 0
 
     def normalize_features(self, scaler: StandardScaler = None, replace_nan_token: int = 0) -> StandardScaler:
         """
@@ -203,9 +322,9 @@ class MoleculeDataset(Dataset):
         if len(self.data) == 0 or self.data[0].features is None:
             return None
 
+        # Use or fit a scaler
         if scaler is not None:
             self.scaler = scaler
-
         elif self.scaler is None:
             features = np.vstack([d.features for d in self.data])
             self.scaler = StandardScaler(replace_nan_token=replace_nan_token)
@@ -215,39 +334,3 @@ class MoleculeDataset(Dataset):
             d.set_features(self.scaler.transform(d.features.reshape(1, -1))[0])
 
         return self.scaler
-
-    def set_targets(self, targets: List[List[float]]):
-        """
-        Sets the targets for each molecule in the dataset. Assumes the targets are aligned with the datapoints.
-
-        :param targets: A list of lists of floats containing targets for each molecule. This must be the
-        same length as the underlying dataset.
-        """
-        assert len(self.data) == len(targets)
-        for i in range(len(self.data)):
-            self.data[i].set_targets(targets[i])
-
-    def sort(self, key: Callable):
-        """
-        Sorts the dataset using the provided key.
-
-        :param key: A function on a MoleculeDatapoint to determine the sorting order.
-        """
-        self.data.sort(key=key)
-
-    def __len__(self) -> int:
-        """
-        Returns the length of the dataset (i.e. the number of molecules).
-
-        :return: The length of the dataset.
-        """
-        return len(self.data)
-
-    def __getitem__(self, idx) -> Union[MoleculeDatapoint, List[MoleculeDatapoint]]:
-        """
-        Gets one or more MoleculeDatapoints via an index or slice.
-
-        :param item: An index (int) or a slice object.
-        :return: A MoleculeDatapoint if an int is provided or a list of MoleculeDatapoints if a slice is provided.
-        """
-        return self.data[idx]

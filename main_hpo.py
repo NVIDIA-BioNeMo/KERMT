@@ -1,6 +1,3 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
-
 # MIT License
 
 # Copyright (c) 2021 Tencent AI Lab.  All rights reserved.
@@ -23,6 +20,23 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#
+# The following notice applies to NVIDIA-authored modifications only.
+# Existing third-party attribution and license notices remain applicable.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use the NVIDIA modifications except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, the NVIDIA
+# modifications are distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations under the License.
+
+import random
 import shutil
 from functools import partial
 import os
@@ -32,7 +46,7 @@ from rdkit import RDLogger
 import json
 
 from kermt.util.parsing import parse_args, get_newest_train_args
-from kermt.util.utils import create_logger, setup_determinism
+from kermt.util.utils import create_logger, setup_tf32
 from task.cross_validate import cross_validate
 from task.fingerprint import generate_fingerprints
 from task.predict import make_predictions, write_prediction
@@ -45,6 +59,30 @@ from optuna.study import MaxTrialsCallback
 from optuna.trial import TrialState
 
 INIT_LR_FACTOR = 10
+
+
+def _json_default(o):
+    """Serialise what json cannot: numpy scalars and arrays, then anything else as str.
+
+    min_val_loss is a numpy float32 (predict accumulates losses in a float32 array),
+    which json.dump rejects with "Object of type float32 is not JSON serializable".
+    .item() keeps numbers numeric; str() is the fallback for anything else vars(args)
+    may carry, so writing the trial record cannot fail.
+    """
+    if isinstance(o, np.generic):
+        return o.item()
+    if isinstance(o, np.ndarray):
+        return o.tolist()
+    return str(o)
+
+def setup(seed):
+    # frozen random seed
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    np.random.seed(seed)
+    random.seed(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.use_deterministic_algorithms(mode=True)
 
 def objective_all(trial, args, logger):
     """
@@ -93,10 +131,10 @@ def objective_all(trial, args, logger):
     ensemble_scores, min_val_loss = run_training(args, logger, return_val=True)
     print(f"*************** min_val_loss for trial {trial_number}: {min_val_loss} ***************")
     trial_dict = vars(args)
-    trial_dict["min_val_loss"] = float(min_val_loss)
-    trial_dict["test_metric"] = float(np.nanmean(ensemble_scores))
-    with open(f"{args.save_dir}/params.json", "w") as outfile:
-        json.dump(trial_dict, outfile)
+    trial_dict["min_val_loss"] = min_val_loss
+    trial_dict["test_metric"] = np.nanmean(ensemble_scores)
+    with open(f"{args.save_dir}/params.json", "w") as outfile: 
+        json.dump(trial_dict, outfile, default=_json_default)
 
     # Move ckpt to actual path
     final_save_dir = os.path.join(parent_save_dir, f"trial_{trial_number}")
@@ -108,9 +146,9 @@ def objective_all(trial, args, logger):
     return min_val_loss
 
 
-def objective_openadmet(trial, args, logger):
+def objective_small_dataset(trial, args, logger):
     """
-    HPO objective for OpenADMET Challenge (~5K samples).
+    HPO objective for small datasets (~5K samples).
     Uses frozen encoder, 1 FFN layer, and simpler hyperparameter space.
     Optimized for small dataset with limited trainable parameters.
     """
@@ -124,7 +162,7 @@ def objective_openadmet(trial, args, logger):
     args.save_dir = os.path.join(args.save_dir, f"tmp_trial_{trial_number}")
     print(f"Saving temporarily to {args.save_dir}")
 
-    ## HPO parameters for OpenADMET (small dataset, frozen encoder)
+    ## HPO parameters for a small dataset with a frozen encoder
     
     # Learning rate - wider range since only training FFN
     # Base config: init_lr=1e-4, max_lr=1e-3, final_lr=1e-5
@@ -160,7 +198,7 @@ def objective_openadmet(trial, args, logger):
     batch_size = trial.suggest_categorical("batch_size", choices=[32, 64, 128])
     args.batch_size = batch_size
 
-    # Fixed for OpenADMET: single FFN layer (data too small for deeper)
+    # Fixed: single FFN layer (data too small for deeper)
     args.ffn_num_layers = 1
     args.ffn_hidden_size = None  # Not used with 1 layer
 
@@ -189,7 +227,7 @@ def objective_openadmet(trial, args, logger):
         "test_metric": float(np.nanmean(ensemble_scores)),
     }
     with open(f"{args.save_dir}/params.json", "w") as outfile: 
-        json.dump(trial_dict, outfile, indent=2)
+        json.dump(trial_dict, outfile, indent=2, default=_json_default)
 
     # Move ckpt to actual path
     final_save_dir = os.path.join(parent_save_dir, f"trial_{trial_number}")
@@ -206,7 +244,10 @@ if __name__ == "__main__":
     args = parse_args()
     print(f"args: {args}")
     # setup random seed
-    setup_determinism(args.seed)
+    setup(seed=args.seed)
+    # Set once here, for the whole HPO process; Optuna trials run in-process (no
+    # spawned subprocesses), unlike main.py's DDP finetune path. See setup_tf32's docstring.
+    setup_tf32(args)
 
     # Set up Optuna storage
     storage = optuna.storages.RDBStorage(
@@ -241,9 +282,9 @@ if __name__ == "__main__":
     print(f"HPO mode: {hpo_mode}")
     print(f"Number of trials for HPO: {args.n_trials}")
     
-    if hpo_mode == 'openadmet':
-        print("Using OpenADMET HPO objective (frozen encoder, 1 FFN layer, small dataset)")
-        objective = partial(objective_openadmet, args=args, logger=logger)
+    if hpo_mode == 'small':
+        print("Using small-dataset HPO objective (frozen encoder, 1 FFN layer)")
+        objective = partial(objective_small_dataset, args=args, logger=logger)
     else:
         print("Using general HPO objective (full model tuning)")
         objective = partial(objective_all, args=args, logger=logger)
@@ -268,4 +309,5 @@ if __name__ == "__main__":
     for key, value in best_trial.params.items():
         print(f"    {key}: {value}")
     
-    print(f"\nBest model saved at: {args.save_dir}/trial_{best_trial.number}/fold_0/model_0/model.pt")
+    _best_name = getattr(args, 'best_model_filename', 'model.pt')
+    print(f"\nBest model saved at: {args.save_dir}/trial_{best_trial.number}/fold_0/model_0/{_best_name}")
